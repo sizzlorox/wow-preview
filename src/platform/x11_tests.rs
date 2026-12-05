@@ -1,9 +1,10 @@
 use super::*;
+use crate::platform::{NativeThumbnails, Rect, ThumbSpec, ThumbStyle, Thumbnails};
 use x11rb::{
     COPY_DEPTH_FROM_PARENT,
     protocol::{
         Event,
-        xproto::{ChangeWindowAttributesAux, CreateWindowAux, PropMode},
+        xproto::{ChangeWindowAttributesAux, CreateWindowAux, ImageFormat, PropMode},
     },
     wrapper::ConnectionExt as _,
 };
@@ -65,18 +66,6 @@ fn ordinary_x11_windows() -> Result<(), Box<dyn std::error::Error>> {
     assert_eq!(windows[0].title, windows[1].title);
     assert!(!windows[0].active && windows[1].active);
 
-    // The blue window completely covers the red one. Simulate a compositing WM.
-    wm.composite_query_version(0, 4)?.reply()?;
-    for &id in &ids {
-        wm.composite_redirect_window(id, Redirect::AUTOMATIC)?
-            .check()?;
-        wm.clear_area(false, id, 0, 0, 0, 0)?.check()?;
-    }
-    for (window, color) in windows.iter().zip([[255, 0, 0, 255], [0, 0, 255, 255]]) {
-        let image = native.preview(window.id, &window.title)?;
-        assert_eq!(image.size, [100, 50]);
-        assert_eq!(image.rgba[0..4], color);
-    }
     for (action, message, value) in [
         (Action::Focus, native.atoms.active, 2),
         (Action::Minimize, native.atoms.change_state, 3),
@@ -90,6 +79,50 @@ fn ordinary_x11_windows() -> Result<(), Box<dyn std::error::Error>> {
         assert_eq!(event.type_, message);
         assert_eq!(event.data.as_data32()[0], value);
     }
+    // The red window is fully covered by the blue one; its live thumbnail must still show red.
+    let mut thumbnails = NativeThumbnails::open(std::sync::Arc::new(|| {}))?;
+    let rect = Rect {
+        x: 300,
+        y: 300,
+        width: 50,
+        height: 25,
+    };
+    thumbnails.sync(
+        &[ThumbSpec {
+            id: windows[0].id,
+            label: String::new(),
+            rect,
+            active: false,
+            minimized: false,
+        }],
+        ThumbStyle {
+            opacity: 100,
+            show_label: false,
+            highlight_active: false,
+            highlight_rgb: [0; 3],
+            highlight_width: 0,
+            locked: false,
+            max_fps: 60,
+        },
+    );
+    let mut pixel = Vec::new();
+    for _ in 0..50 {
+        std::thread::sleep(std::time::Duration::from_millis(40));
+        let image = wm
+            .get_image(ImageFormat::Z_PIXMAP, root, 320, 310, 1, 1, !0)?
+            .reply()?;
+        pixel = image.data[..3].to_vec();
+        if pixel == [0, 0, 255] {
+            break;
+        }
+    }
+    assert_eq!(
+        pixel,
+        [0, 0, 255],
+        "thumbnail should show the obscured red window"
+    );
+    drop(thumbnails);
+
     wm.change_property8(
         PropMode::REPLACE,
         ids[0],
@@ -98,7 +131,12 @@ fn ordinary_x11_windows() -> Result<(), Box<dyn std::error::Error>> {
         b"Unrelated Window",
     )?
     .check()?;
-    assert!(native.preview(windows[0].id, &windows[0].title).is_err());
+    assert!(
+        native
+            .windows()?
+            .iter()
+            .any(|w| w.id == windows[0].id && w.title == "Unrelated Window")
+    );
     wm.destroy_window(ids[0])?.check()?;
     assert_eq!(native.windows()?.len(), 1);
     assert!(native.act(windows[0].id, Action::Focus).is_err());

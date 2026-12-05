@@ -1,19 +1,16 @@
-use super::{Action, Backend, Preview, Window, WindowId, source_size, thumbnail};
+use super::{Action, Backend, Window, WindowId};
 use x11rb::{
     NONE,
     connection::Connection,
-    protocol::{
-        composite::{ConnectionExt as _, Redirect},
-        xproto::{
-            Atom, AtomEnum, ClientMessageEvent, ConnectionExt as _, EventMask, GetPropertyReply,
-            ImageFormat, ImageOrder, MapState, VisualClass, WindowClass,
-        },
+    protocol::xproto::{
+        Atom, AtomEnum, ClientMessageEvent, ConnectionExt as _, EventMask, GetPropertyReply,
+        MapState, WindowClass,
     },
     rust_connection::RustConnection,
 };
 
 pub struct Native {
-    conn: RustConnection,
+    pub(super) conn: RustConnection,
     screen: usize,
     atoms: Atoms,
 }
@@ -86,80 +83,10 @@ impl Native {
             minimized,
         })
     }
-
-    fn capture_pixmap(
-        &self,
-        pixmap: u32,
-        visual_id: u32,
-    ) -> Result<Preview, Box<dyn std::error::Error>> {
-        let geometry = self.conn.get_geometry(pixmap)?.reply()?;
-        let (w, h) = (usize::from(geometry.width), usize::from(geometry.height));
-        source_size(w, h)?;
-        let setup = self.conn.setup();
-        let fmt = setup
-            .pixmap_formats
-            .iter()
-            .find(|f| f.depth == geometry.depth)
-            .ok_or("Unknown X11 pixmap format.")?;
-        let visual = setup.roots[self.screen]
-            .allowed_depths
-            .iter()
-            .flat_map(|d| &d.visuals)
-            .find(|v| v.visual_id == visual_id && v.class == VisualClass::TRUE_COLOR)
-            .ok_or("Preview requires a TrueColor X11 visual.")?;
-        if !matches!(fmt.bits_per_pixel, 16 | 24 | 32) || fmt.scanline_pad == 0 {
-            return Err("Unsupported X11 pixel format.".into());
-        }
-        let bpp = usize::from(fmt.bits_per_pixel);
-        let pad = usize::from(fmt.scanline_pad);
-        let stride = (w * bpp).div_ceil(pad) * pad / 8;
-        let data = self
-            .conn
-            .get_image(
-                ImageFormat::Z_PIXMAP,
-                pixmap,
-                0,
-                0,
-                geometry.width,
-                geometry.height,
-                u32::MAX,
-            )?
-            .reply()?
-            .data;
-        if stride < w * (bpp / 8) || data.len() < stride * h {
-            return Err("X11 returned a truncated preview.".into());
-        }
-        let channel = |pixel: u32, mask: u32| {
-            if mask == 0 {
-                return 0;
-            }
-            let shift = mask.trailing_zeros();
-            let value = u64::from((pixel & mask) >> shift);
-            (value * 255 / u64::from(mask >> shift)) as u8
-        };
-        Ok(thumbnail(w, h, |x, y| {
-            let offset = y * stride + x * (bpp / 8);
-            let mut raw = [0; 4];
-            let bytes = &data[offset..offset + bpp / 8];
-            let pixel = if setup.image_byte_order == ImageOrder::LSB_FIRST {
-                raw[..bytes.len()].copy_from_slice(bytes);
-                u32::from_le_bytes(raw)
-            } else {
-                raw[4 - bytes.len()..].copy_from_slice(bytes);
-                u32::from_be_bytes(raw)
-            };
-            [
-                channel(pixel, visual.red_mask),
-                channel(pixel, visual.green_mask),
-                channel(pixel, visual.blue_mask),
-                255,
-            ]
-        })?)
-    }
 }
 
 impl Backend for Native {
-    const GUIDANCE: &'static str = "Linux requires an X11 session and a window manager for switching; XComposite is required for previews. Native Wayland and XWayland sessions are not supported.";
+    const GUIDANCE: &'static str = "Linux requires an X11 session and a window manager for switching; XComposite, XRender, and XDamage are required for live thumbnails. Native Wayland and XWayland sessions are not supported.";
     const CAN_MINIMIZE: bool = true;
 
     fn open() -> Result<Self, String> {
@@ -255,56 +182,6 @@ impl Backend for Native {
             .map_err(|e| e.to_string())?
             .check()
             .map_err(|e| e.to_string())
-    }
-
-    fn preview(&self, id: WindowId, title: &str) -> Result<Preview, String> {
-        let capture = || -> Result<Preview, Box<dyn std::error::Error>> {
-            let window = id.native as u32;
-            if self
-                .window(window, NONE)
-                .is_none_or(|w| w.id != id || w.minimized || w.title != title)
-            {
-                return Err("That window changed or is no longer visible.".into());
-            }
-            let visual = self.conn.get_window_attributes(window)?.reply()?.visual;
-            let version = self.conn.composite_query_version(0, 4)?.reply()?;
-            if (version.major_version, version.minor_version) < (0, 2) {
-                return Err("XComposite 0.2 or newer is required.".into());
-            }
-            let pixmap = self.conn.generate_id()?;
-            let name_pixmap = || -> Result<(), Box<dyn std::error::Error>> {
-                self.conn
-                    .composite_name_window_pixmap(window, pixmap)?
-                    .check()?;
-                Ok(())
-            };
-            let redirected_here = if name_pixmap().is_ok() {
-                false
-            } else {
-                self.conn
-                    .composite_redirect_window(window, Redirect::AUTOMATIC)?
-                    .check()?;
-                true
-            };
-            let result = if redirected_here {
-                name_pixmap()
-            } else {
-                Ok(())
-            }
-            .and_then(|()| {
-                let result = self.capture_pixmap(pixmap, visual);
-                let _ = self.conn.free_pixmap(pixmap).map(|cookie| cookie.check());
-                result
-            });
-            if redirected_here {
-                let _ = self
-                    .conn
-                    .composite_unredirect_window(window, Redirect::AUTOMATIC)
-                    .map(|cookie| cookie.check());
-            }
-            result
-        };
-        capture().map_err(|e| format!("XComposite preview unavailable: {e}"))
     }
 }
 

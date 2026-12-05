@@ -1,15 +1,17 @@
 #[cfg(target_os = "linux")]
 mod x11;
 #[cfg(target_os = "linux")]
-pub use x11::Native;
+mod x11_thumbs;
+#[cfg(target_os = "linux")]
+pub use {x11::Native, x11_thumbs::NativeThumbnails};
 #[cfg(target_os = "macos")]
 mod macos;
 #[cfg(target_os = "macos")]
-pub use macos::Native;
+pub use macos::{Native, NativeThumbnails};
 #[cfg(target_os = "windows")]
 mod windows;
 #[cfg(target_os = "windows")]
-pub use windows::Native;
+pub use windows::{Native, NativeThumbnails};
 
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct WindowId {
@@ -32,11 +34,6 @@ pub struct Window {
     pub minimized: bool,
 }
 
-pub struct Preview {
-    pub size: [usize; 2],
-    pub rgba: Vec<u8>,
-}
-
 #[derive(Clone, Copy)]
 pub enum Action {
     Focus,
@@ -50,54 +47,69 @@ pub trait Backend: Sized {
     fn open() -> Result<Self, String>;
     fn windows(&self) -> Result<Vec<Window>, String>;
     fn act(&self, id: WindowId, action: Action) -> Result<(), String>;
-    fn preview(&self, id: WindowId, title: &str) -> Result<Preview, String>;
 
     #[cfg(target_os = "macos")]
     fn request_capture_permission(&self);
 }
 
-#[cfg(any(not(target_os = "macos"), test))]
-const MAX_SOURCE_PIXELS: usize = 16_777_216;
-const MAX_THUMBNAIL_EDGE: usize = 512;
-
-#[cfg(any(not(target_os = "macos"), test))]
-fn source_size(width: usize, height: usize) -> Result<(), String> {
-    if matches!(width.checked_mul(height), Some(1..=MAX_SOURCE_PIXELS)) {
-        Ok(())
-    } else {
-        Err("Window dimensions are not supported for preview.".into())
-    }
+/// A screen rectangle in physical pixels.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Rect {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
 }
 
-#[cfg(any(not(target_os = "macos"), test))]
-fn thumbnail(
-    width: usize,
-    height: usize,
-    mut pixel: impl FnMut(usize, usize) -> [u8; 4],
-) -> Result<Preview, String> {
-    source_size(width, height)?;
-    let longest = width.max(height).max(MAX_THUMBNAIL_EDGE);
-    let w = (width * MAX_THUMBNAIL_EDGE / longest).max(1);
-    let h = (height * MAX_THUMBNAIL_EDGE / longest).max(1);
-    let mut rgba = Vec::with_capacity(w * h * 4);
-    for y in 0..h {
-        for x in 0..w {
-            rgba.extend(pixel(x * width / w, y * height / h));
-        }
-    }
-    Ok(Preview { size: [w, h], rgba })
+/// One floating live thumbnail that should exist for a client window.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ThumbSpec {
+    pub id: WindowId,
+    pub label: String,
+    pub rect: Rect,
+    pub active: bool,
+    pub minimized: bool,
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ThumbStyle {
+    /// 20–100 percent.
+    pub opacity: u8,
+    pub show_label: bool,
+    pub highlight_active: bool,
+    pub highlight_rgb: [u8; 3],
+    /// Border width in pixels; 0 disables the border.
+    pub highlight_width: u8,
+    /// When locked, right-drag moving and resizing are ignored.
+    pub locked: bool,
+    /// Redraw cap for backends that copy frames themselves.
+    pub max_fps: u8,
+}
 
-    #[test]
-    fn thumbnails_are_bounded_and_keep_aspect_ratio() {
-        let frame = thumbnail(1920, 960, |_, _| [10, 20, 30, 255]).unwrap();
-        assert_eq!(frame.size, [512, 256]);
-        assert_eq!(frame.rgba.len(), 512 * 256 * 4);
-        assert_eq!(&frame.rgba[0..4], &[10, 20, 30, 255]);
-        assert!(thumbnail(usize::MAX, 2, |_, _| unreachable!()).is_err());
-    }
+pub const MIN_THUMBNAIL: [u32; 2] = [96, 54];
+pub const MAX_THUMBNAIL: [u32; 2] = [960, 540];
+
+/// User interaction with a thumbnail, following EVE-O Preview's mouse bindings.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ThumbEvent {
+    /// Left click.
+    Activate(WindowId),
+    /// Ctrl + left click.
+    Minimize(WindowId),
+    /// Right-drag finished at this top-left position.
+    Moved(WindowId, [i32; 2]),
+    /// Left+right drag finished with this size.
+    Resized(WindowId, [u32; 2]),
+}
+
+pub type Wake = std::sync::Arc<dyn Fn() + Send + Sync>;
+
+/// Borderless, always-on-top, live thumbnail windows that are not shown in the taskbar.
+pub trait Thumbnails: Sized {
+    /// `wake` must be called after queueing events so the UI thread polls `events`.
+    fn open(wake: Wake) -> Result<Self, String>;
+    /// Creates, moves, restyles, and closes thumbnail windows to match `specs`.
+    /// Called on the UI thread every frame; must be cheap when nothing changed.
+    fn sync(&mut self, specs: &[ThumbSpec], style: ThumbStyle);
+    fn events(&mut self) -> Vec<ThumbEvent>;
 }
