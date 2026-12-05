@@ -82,15 +82,15 @@ int wp_focus(uint32_t number, uint32_t pid) {
         AXUIElementRef app = AXUIElementCreateApplication((pid_t)pid);
         if (!app) return 2;
         AXUIElementSetMessagingTimeout(app, 0.25f);
-        NSArray *axWindows = axAttribute(app, CFSTR(kAXWindowsAttribute));
+        NSArray *axWindows = axAttribute(app, kAXWindowsAttribute);
         AXUIElementRef match = NULL;
         if ([axWindows isKindOfClass:NSArray.class]) {
             for (id object in axWindows) {
                 AXUIElementRef window = (__bridge AXUIElementRef)object;
                 if (CFGetTypeID(window) != AXUIElementGetTypeID() ||
-                    ![axAttribute(window, CFSTR(kAXTitleAttribute)) isEqual:title]) continue;
-                id position = axAttribute(window, CFSTR(kAXPositionAttribute));
-                id size = axAttribute(window, CFSTR(kAXSizeAttribute));
+                    ![axAttribute(window, kAXTitleAttribute) isEqual:title]) continue;
+                id position = axAttribute(window, kAXPositionAttribute);
+                id size = axAttribute(window, kAXSizeAttribute);
                 CGRect other;
                 if (!position || !size ||
                     CFGetTypeID((__bridge CFTypeRef)position) != AXValueGetTypeID() ||
@@ -107,7 +107,7 @@ int wp_focus(uint32_t number, uint32_t pid) {
             NSRunningApplication *application =
                 [NSRunningApplication runningApplicationWithProcessIdentifier:(pid_t)pid];
             bool activated = application.active || [application activateWithOptions:0];
-            raised = activated && AXUIElementPerformAction(match, CFSTR(kAXRaiseAction)) == kAXErrorSuccess;
+            raised = activated && AXUIElementPerformAction(match, kAXRaiseAction) == kAXErrorSuccess;
         }
         CFRelease(app);
         return raised ? 0 : 2;
