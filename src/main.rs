@@ -1,3 +1,6 @@
+// Release builds are GUI-only on Windows; do not open a console window.
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 mod app;
 mod config;
 mod platform;
@@ -18,6 +21,13 @@ fn main() -> eframe::Result {
     eframe::run_native(
         "WoW Preview & Switcher",
         options,
-        Box::new(move |_| Ok(Box::new(ui::Panel::new(store, settings, notice)))),
+        Box::new(move |cc| {
+            Ok(Box::new(ui::Panel::new(
+                &cc.egui_ctx,
+                store,
+                settings,
+                notice,
+            )))
+        }),
     )
 }

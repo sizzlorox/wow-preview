@@ -37,6 +37,10 @@ pub struct Panel {
     observed_size: Option<[f32; 2]>,
 }
 
+const SCAN_INTERVAL: Duration = Duration::from_millis(500);
+/// egui wakes up to one predicted frame early, so work this close to its deadline is treated as due.
+const WAKE_SLACK: Duration = Duration::from_millis(25);
+
 pub fn level(always_on_top: bool) -> egui::WindowLevel {
     if always_on_top {
         egui::WindowLevel::AlwaysOnTop
@@ -46,12 +50,17 @@ pub fn level(always_on_top: bool) -> egui::WindowLevel {
 }
 
 impl Panel {
-    pub fn new(store: Store, settings: Settings, config_notice: Option<String>) -> Self {
+    pub fn new(
+        ctx: &egui::Context,
+        store: Store,
+        settings: Settings,
+        config_notice: Option<String>,
+    ) -> Self {
         let backend = Native::open();
-        let mut hotkeys = Hotkeys::new(backend.is_ok());
+        let mut hotkeys = Hotkeys::new(backend.is_ok(), ctx);
         hotkeys.apply(&settings);
         let worker = if backend.is_ok() {
-            CaptureWorker::start().map_err(|e| format!("Cannot start preview worker: {e}"))
+            CaptureWorker::start(ctx).map_err(|e| format!("Cannot start preview worker: {e}"))
         } else {
             Err("Desktop window management is unavailable in this session.".into())
         };
@@ -125,13 +134,14 @@ impl Panel {
         self.last_scan = None;
     }
 
+    /// Returns how long until the next capture is due, if one is scheduled.
     fn previews(
         &mut self,
         ctx: &egui::Context,
         now: Instant,
         paused: bool,
         eligible: &HashSet<WindowId>,
-    ) {
+    ) -> Option<Duration> {
         if paused && !self.paused {
             self.epoch += 1;
             self.tiles.clear();
@@ -185,9 +195,11 @@ impl Panel {
         }
         self.tiles.retain(|id, _| eligible.contains(id));
         if paused || self.pending.is_some() {
-            return;
+            return None;
         }
-        let Ok(worker) = &self.worker else { return };
+        let Ok(worker) = &self.worker else {
+            return None;
+        };
         let interval = Duration::from_millis(self.settings.preview_interval_ms);
         let candidate = self
             .clients
@@ -202,8 +214,12 @@ impl Panel {
                 )
             })
             .min();
-        if let Some((last, id, generation)) = candidate
-            && last.is_none_or(|t| now.duration_since(t) >= interval)
+        let (last, id, generation) = candidate?;
+        if let Some(last) = last
+            && now.duration_since(last) + WAKE_SLACK < interval
+        {
+            return Some(interval - now.duration_since(last));
+        }
         {
             let request = CaptureRequest {
                 id,
@@ -226,6 +242,7 @@ impl Panel {
                 self.worker = Err("The preview worker stopped; restart to try again.".into());
             }
         }
+        None
     }
 
     fn save(&mut self, ctx: &egui::Context) {
@@ -292,7 +309,7 @@ impl Panel {
         let window = &client.window;
         let mut action = None;
         let mut hidden = false;
-        egui::Frame::group(ui.style()).show(ui, |ui| {
+        egui::Frame::group(ui.style()).show(ui, |ui| ui.vertical(|ui| {
             ui.set_width(width);
             let status = if window.minimized { "Minimized" } else if window.active { "Active" } else { "Inactive" };
             let slot = client.slot.map_or("No hotkey slot".into(), |n| format!("Slot {}", n + 1));
@@ -333,18 +350,17 @@ impl Panel {
                 }
                 hidden = ui.button("Hide").clicked();
             });
-        });
+        }));
         (action, hidden)
     }
 }
 
 impl eframe::App for Panel {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        ctx.request_repaint_after(Duration::from_millis(100));
         let now = Instant::now();
         if self
             .last_scan
-            .is_none_or(|scan| now.duration_since(scan) >= Duration::from_millis(500))
+            .is_none_or(|scan| now.duration_since(scan) + WAKE_SLACK >= SCAN_INTERVAL)
         {
             self.scan(now);
         }
@@ -462,12 +478,17 @@ impl eframe::App for Panel {
                 .map(|(&id, _)| id)
                 .collect()
         };
-        self.previews(
+        let capture_due = self.previews(
             ctx,
             Instant::now(),
             minimized || self.settings.pause_previews || eligible.is_empty(),
             &eligible,
         );
+        // Hotkeys and capture results wake the UI; otherwise only wake for the next scan or capture.
+        let scan_due = self.last_scan.map_or(Duration::ZERO, |scan| {
+            SCAN_INTERVAL.saturating_sub(scan.elapsed())
+        });
+        ctx.request_repaint_after(capture_due.map_or(scan_due, |due| due.min(scan_due)));
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {

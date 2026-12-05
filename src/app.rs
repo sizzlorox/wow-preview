@@ -2,6 +2,7 @@ use crate::{
     config::{SLOTS, Settings, parse_binding},
     platform::{Backend, Native, Preview, Window, WindowId},
 };
+use eframe::egui;
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState, hotkey::HotKey};
 use std::{
     collections::{BTreeMap, HashSet},
@@ -97,10 +98,19 @@ pub struct Hotkeys {
     registered: [Option<HotKey>; SLOTS],
     pub errors: [Option<String>; SLOTS],
     last_press: [Option<Instant>; SLOTS],
+    events: Receiver<GlobalHotKeyEvent>,
 }
 
 impl Hotkeys {
-    pub fn new(available: bool) -> Self {
+    /// Hotkey events wake the UI so it does not need to poll for them.
+    pub fn new(available: bool, ctx: &egui::Context) -> Self {
+        let (sender, events) = mpsc::channel();
+        let ctx = ctx.clone();
+        GlobalHotKeyEvent::set_event_handler(Some(move |event| {
+            if sender.send(event).is_ok() {
+                ctx.request_repaint();
+            }
+        }));
         Self {
             manager: if available {
                 GlobalHotKeyManager::new().map_err(|e| e.to_string())
@@ -110,6 +120,7 @@ impl Hotkeys {
             registered: Default::default(),
             errors: Default::default(),
             last_press: Default::default(),
+            events,
         }
     }
 
@@ -151,12 +162,12 @@ impl Hotkeys {
             }
         }
         // Do not process a queued event using an updated binding.
-        for _ in GlobalHotKeyEvent::receiver().try_iter() {}
+        for _ in self.events.try_iter() {}
     }
 
     pub fn pressed(&mut self) -> Vec<usize> {
         let mut slots = Vec::new();
-        for event in GlobalHotKeyEvent::receiver().try_iter().take(32) {
+        for event in self.events.try_iter().take(32) {
             if event.state != HotKeyState::Pressed {
                 continue;
             }
@@ -185,7 +196,9 @@ pub struct CaptureWorker {
 }
 
 impl CaptureWorker {
-    pub fn start() -> std::io::Result<Self> {
+    /// Results wake the UI, so it never polls for a pending capture.
+    pub fn start(ctx: &egui::Context) -> std::io::Result<Self> {
+        let ctx = ctx.clone();
         let (requests, input) = mpsc::sync_channel::<CaptureRequest>(1);
         let (output, results) = mpsc::sync_channel(1);
         std::thread::Builder::new()
@@ -200,6 +213,7 @@ impl CaptureWorker {
                     if output.send((request, result)).is_err() {
                         break;
                     }
+                    ctx.request_repaint();
                 }
             })?;
         Ok(Self { requests, results })
