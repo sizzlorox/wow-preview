@@ -1,6 +1,6 @@
 use crate::{
     app::{Clients, Hotkeys, layout_key, matches_title, snap, thumb_specs},
-    config::{Settings, Store, THUMBNAIL_HEIGHT, THUMBNAIL_WIDTH},
+    config::{MAX_HIGHLIGHT_WIDTH, Settings, Store, THUMBNAIL_HEIGHT, THUMBNAIL_WIDTH},
     platform::{
         Action, Backend, MAX_THUMBNAIL, MIN_THUMBNAIL, Native, NativeThumbnails, ThumbEvent,
         ThumbStyle, Thumbnails, WindowId,
@@ -135,8 +135,8 @@ impl Panel {
                     let Some(key) = layout_key(&self.clients, id) else {
                         continue;
                     };
-                    let size = self.settings.thumbnail_size.map(u32::from);
-                    let others: Vec<_> = thumb_specs(&self.clients, &self.settings)
+                    let size = self.draft.thumbnail_size.map(u32::from);
+                    let others: Vec<_> = thumb_specs(&self.clients, &self.thumbnail_settings())
                         .into_iter()
                         .filter(|spec| spec.id != id)
                         .map(|spec| spec.rect)
@@ -161,31 +161,53 @@ impl Panel {
                         width.clamp(*THUMBNAIL_WIDTH.start(), *THUMBNAIL_WIDTH.end()),
                         height.clamp(*THUMBNAIL_HEIGHT.start(), *THUMBNAIL_HEIGHT.end()),
                     ];
+                    self.draft.thumbnail_size = self.settings.thumbnail_size;
                     self.persist();
                 }
             }
         }
     }
 
+    /// Saved settings with the draft's thumbnail appearance, so edits preview live before saving.
+    fn thumbnail_settings(&self) -> Settings {
+        let d = &self.draft;
+        Settings {
+            thumbnail_size: d.thumbnail_size,
+            thumbnail_opacity: d.thumbnail_opacity,
+            preview_fps: d.preview_fps,
+            show_labels: d.show_labels,
+            highlight_active: d.highlight_active,
+            highlight_color: d.highlight_color,
+            highlight_width: d.highlight_width,
+            hide_active: d.hide_active,
+            hide_when_inactive: d.hide_when_inactive,
+            lock_positions: d.lock_positions,
+            ..self.settings.clone()
+        }
+    }
+
     fn sync_thumbnails(&mut self) {
-        let Ok(thumbnails) = &mut self.thumbnails else {
+        if self.thumbnails.is_err() {
             return;
-        };
+        }
+        let view = self.thumbnail_settings();
         let specs = if self.discovery_error.is_some() {
             Vec::new()
         } else {
-            thumb_specs(&self.clients, &self.settings)
+            thumb_specs(&self.clients, &view)
         };
-        thumbnails.sync(
-            &specs,
-            ThumbStyle {
-                opacity: self.settings.thumbnail_opacity,
-                show_label: self.settings.show_labels,
-                highlight_active: self.settings.highlight_active,
-                locked: self.settings.lock_positions,
-                max_fps: self.settings.preview_fps,
-            },
-        );
+        let style = ThumbStyle {
+            opacity: view.thumbnail_opacity,
+            show_label: view.show_labels,
+            highlight_active: view.highlight_active,
+            highlight_rgb: view.highlight_color,
+            highlight_width: view.highlight_width,
+            locked: view.lock_positions,
+            max_fps: view.preview_fps,
+        };
+        if let Ok(thumbnails) = &mut self.thumbnails {
+            thumbnails.sync(&specs, style);
+        }
     }
 
     fn save(&mut self, ctx: &egui::Context) {
@@ -219,9 +241,18 @@ impl Panel {
             ui.add(egui::Slider::new(w, THUMBNAIL_WIDTH).suffix(" px").text("Width"));
             ui.add(egui::Slider::new(h, THUMBNAIL_HEIGHT).suffix(" px").text("Height"));
             ui.add(egui::Slider::new(&mut self.draft.thumbnail_opacity, 20..=100).suffix(" %").text("Opacity"));
+            #[cfg(target_os = "linux")]
+            ui.small("Transparency on X11 needs a compositing manager (KWin, Mutter, picom, …).");
+            ui.small("Changes preview live. Drag a thumbnail with left+right mouse buttons to resize.");
             ui.add(egui::Slider::new(&mut self.draft.preview_fps, 1..=60).suffix(" fps").text("Max refresh (Linux/macOS)"));
             ui.checkbox(&mut self.draft.show_labels, "Show client name on thumbnails");
-            ui.checkbox(&mut self.draft.highlight_active, "Highlight the active client");
+            ui.horizontal(|ui| {
+                ui.checkbox(&mut self.draft.highlight_active, "Highlight the active client");
+                ui.add_enabled_ui(self.draft.highlight_active, |ui| {
+                    ui.color_edit_button_srgb(&mut self.draft.highlight_color);
+                    ui.add(egui::Slider::new(&mut self.draft.highlight_width, 0..=MAX_HIGHLIGHT_WIDTH).suffix(" px"));
+                });
+            });
             ui.checkbox(&mut self.draft.hide_active, "Hide the active client's thumbnail");
             ui.checkbox(&mut self.draft.hide_when_inactive, "Hide thumbnails when no client is active");
             ui.checkbox(&mut self.draft.lock_positions, "Lock thumbnail positions");
@@ -413,6 +444,8 @@ impl eframe::App for Panel {
                     opacity: 100,
                     show_label: false,
                     highlight_active: false,
+                    highlight_rgb: [0; 3],
+                    highlight_width: 0,
                     locked: true,
                     max_fps: 1,
                 },

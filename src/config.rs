@@ -18,6 +18,7 @@ pub const THUMBNAIL_WIDTH: std::ops::RangeInclusive<u16> = 96..=960;
 pub const THUMBNAIL_HEIGHT: std::ops::RangeInclusive<u16> = 54..=540;
 /// Saved thumbnail positions must stay within a plausible virtual desktop.
 pub const POSITION_LIMIT: i32 = 32_000;
+pub const MAX_HIGHLIGHT_WIDTH: u8 = 10;
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(default, deny_unknown_fields)]
@@ -39,6 +40,10 @@ pub struct Settings {
     pub preview_fps: u8,
     pub show_labels: bool,
     pub highlight_active: bool,
+    /// Border colour of the active client's thumbnail (EVE-O default: GreenYellow).
+    pub highlight_color: [u8; 3],
+    /// Border width in pixels; 0 disables the border.
+    pub highlight_width: u8,
     pub lock_positions: bool,
     /// Screen positions of thumbnails, keyed by `app::layout_key`.
     pub layout: BTreeMap<String, [i32; 2]>,
@@ -60,6 +65,8 @@ impl Default for Settings {
             preview_fps: 30,
             show_labels: true,
             highlight_active: true,
+            highlight_color: [173, 255, 47],
+            highlight_width: 3,
             lock_positions: false,
             layout: BTreeMap::new(),
         }
@@ -139,11 +146,12 @@ impl Settings {
             || !THUMBNAIL_HEIGHT.contains(&self.thumbnail_size[1])
             || !(20..=100).contains(&self.thumbnail_opacity)
             || !(1..=60).contains(&self.preview_fps)
+            || self.highlight_width > MAX_HIGHLIGHT_WIDTH
             || !(360.0..=3840.).contains(&self.panel_size[0])
             || !(240.0..=2160.).contains(&self.panel_size[1])
         {
             return Err(
-                "Thumbnail size, opacity, frame rate, or panel size is out of range.".into(),
+                "Thumbnail size, opacity, frame rate, highlight width, or panel size is out of range.".into(),
             );
         }
         if self.layout.len() > MAX_LAYOUT_ENTRIES
