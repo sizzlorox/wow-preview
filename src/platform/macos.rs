@@ -1,5 +1,5 @@
-use super::{Action, Backend, Preview, Window, WindowId};
-use std::ffi::{CStr, CString, c_char, c_void};
+use super::{Action, Backend, Window, WindowId};
+use std::ffi::{CStr, c_char, c_void};
 
 type Callback = unsafe extern "C" fn(*mut c_void, u32, u32, *const c_char, bool);
 
@@ -7,14 +7,6 @@ unsafe extern "C" {
     fn wp_windows(context: *mut c_void, callback: Callback) -> bool;
     fn wp_focus(window: u32, pid: u32) -> i32;
     fn wp_capture_permission(request: bool) -> bool;
-    fn wp_preview(
-        window: u32,
-        pid: u32,
-        title: *const c_char,
-        rgba: *mut u8,
-        width: *mut usize,
-        height: *mut usize,
-    ) -> bool;
 }
 
 pub struct Native;
@@ -71,35 +63,22 @@ impl Backend for Native {
         }
     }
 
-    fn preview(&self, id: WindowId, title: &str) -> Result<Preview, String> {
-        if !unsafe { wp_capture_permission(false) } {
-            return Err("Grant Screen Recording in System Settings → Privacy & Security.".into());
-        }
-        const EDGE: usize = super::MAX_THUMBNAIL_EDGE;
-        let title = CString::new(title).map_err(|_| "Window title is invalid.")?;
-        let mut rgba = vec![0; EDGE * EDGE * 4];
-        let (mut width, mut height) = (0, 0);
-        let ok = unsafe {
-            wp_preview(
-                id.native as u32,
-                id.owner,
-                title.as_ptr(),
-                rgba.as_mut_ptr(),
-                &mut width,
-                &mut height,
-            )
-        };
-        if !ok || !(1..=EDGE).contains(&width) || !(1..=EDGE).contains(&height) {
-            return Err("ScreenCaptureKit could not capture this window. Check permission and make sure the window is on the current Space.".into());
-        }
-        rgba.truncate(width * height * 4);
-        Ok(Preview {
-            size: [width, height],
-            rgba,
-        })
-    }
-
     fn request_capture_permission(&self) {
         unsafe { wp_capture_permission(true) };
+    }
+}
+
+/// Placeholder until the native live thumbnail backend lands.
+pub struct NativeThumbnails;
+
+impl super::Thumbnails for NativeThumbnails {
+    fn open(_wake: super::Wake) -> Result<Self, String> {
+        Err("Live thumbnails are not implemented on this platform yet.".into())
+    }
+
+    fn sync(&mut self, _specs: &[super::ThumbSpec], _style: super::ThumbStyle) {}
+
+    fn events(&mut self) -> Vec<super::ThumbEvent> {
+        Vec::new()
     }
 }

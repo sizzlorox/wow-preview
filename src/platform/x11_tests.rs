@@ -65,18 +65,6 @@ fn ordinary_x11_windows() -> Result<(), Box<dyn std::error::Error>> {
     assert_eq!(windows[0].title, windows[1].title);
     assert!(!windows[0].active && windows[1].active);
 
-    // The blue window completely covers the red one. Simulate a compositing WM.
-    wm.composite_query_version(0, 4)?.reply()?;
-    for &id in &ids {
-        wm.composite_redirect_window(id, Redirect::AUTOMATIC)?
-            .check()?;
-        wm.clear_area(false, id, 0, 0, 0, 0)?.check()?;
-    }
-    for (window, color) in windows.iter().zip([[255, 0, 0, 255], [0, 0, 255, 255]]) {
-        let image = native.preview(window.id, &window.title)?;
-        assert_eq!(image.size, [100, 50]);
-        assert_eq!(image.rgba[0..4], color);
-    }
     for (action, message, value) in [
         (Action::Focus, native.atoms.active, 2),
         (Action::Minimize, native.atoms.change_state, 3),
@@ -98,7 +86,12 @@ fn ordinary_x11_windows() -> Result<(), Box<dyn std::error::Error>> {
         b"Unrelated Window",
     )?
     .check()?;
-    assert!(native.preview(windows[0].id, &windows[0].title).is_err());
+    assert!(
+        native
+            .windows()?
+            .iter()
+            .any(|w| w.id == windows[0].id && w.title == "Unrelated Window")
+    );
     wm.destroy_window(ids[0])?.check()?;
     assert_eq!(native.windows()?.len(), 1);
     assert!(native.act(windows[0].id, Action::Focus).is_err());

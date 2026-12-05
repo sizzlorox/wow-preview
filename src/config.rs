@@ -3,30 +3,45 @@ use directories::ProjectDirs;
 use global_hotkey::hotkey::{HotKey, Modifiers};
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::BTreeMap,
     fs::File,
     io::{Read, Write},
     path::{Path, PathBuf},
 };
 
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 const MAX_BYTES: u64 = 64 * 1024;
 pub const SLOTS: usize = 9;
 pub const DEFAULT_TITLE: &str = "World of Warcraft";
+pub const MAX_LAYOUT_ENTRIES: usize = 64;
+pub const THUMBNAIL_WIDTH: std::ops::RangeInclusive<u16> = 96..=960;
+pub const THUMBNAIL_HEIGHT: std::ops::RangeInclusive<u16> = 54..=540;
+/// Saved thumbnail positions must stay within a plausible virtual desktop.
+pub const POSITION_LIMIT: i32 = 32_000;
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct Settings {
     pub version: u32,
     pub title_prefix: String,
     pub hotkeys: [String; SLOTS],
-    pub preview_interval_ms: u64,
-    pub thumbnail_width: u16,
     pub panel_size: [f32; 2],
-    pub compact: bool,
     pub always_on_top: bool,
+    /// Do not show a thumbnail for the client that currently has focus.
     pub hide_active: bool,
-    pub hide_panel_when_inactive: bool,
+    /// Hide all thumbnails while no candidate has focus.
+    pub hide_when_inactive: bool,
+    /// Turn all floating thumbnails off.
     pub pause_previews: bool,
+    pub thumbnail_size: [u16; 2],
+    pub thumbnail_opacity: u8,
+    /// Upper bound for redraws where the OS does not compose thumbnails itself.
+    pub preview_fps: u8,
+    pub show_labels: bool,
+    pub highlight_active: bool,
+    pub lock_positions: bool,
+    /// Screen positions of thumbnails, keyed by `app::layout_key`.
+    pub layout: BTreeMap<String, [i32; 2]>,
 }
 
 impl Default for Settings {
@@ -35,14 +50,57 @@ impl Default for Settings {
             version: VERSION,
             title_prefix: DEFAULT_TITLE.into(),
             hotkeys: Default::default(),
-            preview_interval_ms: 750,
-            thumbnail_width: 240,
-            panel_size: [550., 440.],
-            compact: true,
+            panel_size: [420., 520.],
             always_on_top: false,
             hide_active: false,
-            hide_panel_when_inactive: false,
+            hide_when_inactive: false,
             pause_previews: false,
+            thumbnail_size: [384, 216],
+            thumbnail_opacity: 100,
+            preview_fps: 30,
+            show_labels: true,
+            highlight_active: true,
+            lock_positions: false,
+            layout: BTreeMap::new(),
+        }
+    }
+}
+
+/// The version 1 format, read only to migrate it.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SettingsV1 {
+    #[allow(dead_code)]
+    version: u32,
+    title_prefix: String,
+    hotkeys: [String; SLOTS],
+    #[allow(dead_code)]
+    preview_interval_ms: u64,
+    thumbnail_width: u16,
+    panel_size: [f32; 2],
+    #[allow(dead_code)]
+    compact: bool,
+    always_on_top: bool,
+    hide_active: bool,
+    hide_panel_when_inactive: bool,
+    pause_previews: bool,
+}
+
+impl From<SettingsV1> for Settings {
+    fn from(old: SettingsV1) -> Self {
+        let width = old
+            .thumbnail_width
+            .clamp(*THUMBNAIL_WIDTH.start(), *THUMBNAIL_WIDTH.end());
+        Self {
+            title_prefix: old.title_prefix,
+            hotkeys: old.hotkeys,
+            panel_size: old.panel_size,
+            always_on_top: old.always_on_top,
+            hide_active: old.hide_active,
+            hide_when_inactive: old.hide_panel_when_inactive,
+            pause_previews: old.pause_previews,
+            thumbnail_size: [width, (width * 9 / 16).max(*THUMBNAIL_HEIGHT.start())],
+            ..Self::default()
         }
     }
 }
@@ -77,12 +135,23 @@ impl Settings {
         if !(3..=128).contains(&prefix.chars().count()) || prefix.chars().any(char::is_control) {
             return Err("Window title prefix must be 3–128 printable characters.".into());
         }
-        if !(250..=10_000).contains(&self.preview_interval_ms)
-            || !(120..=480).contains(&self.thumbnail_width)
+        if !THUMBNAIL_WIDTH.contains(&self.thumbnail_size[0])
+            || !THUMBNAIL_HEIGHT.contains(&self.thumbnail_size[1])
+            || !(20..=100).contains(&self.thumbnail_opacity)
+            || !(1..=60).contains(&self.preview_fps)
             || !(360.0..=3840.).contains(&self.panel_size[0])
             || !(240.0..=2160.).contains(&self.panel_size[1])
         {
-            return Err("Preview interval, thumbnail width, or panel size is out of range.".into());
+            return Err(
+                "Thumbnail size, opacity, frame rate, or panel size is out of range.".into(),
+            );
+        }
+        if self.layout.len() > MAX_LAYOUT_ENTRIES
+            || self.layout.iter().any(|(key, pos)| {
+                key.is_empty() || key.len() > 600 || pos.iter().any(|v| v.abs() > POSITION_LIMIT)
+            })
+        {
+            return Err("Saved thumbnail layout is invalid.".into());
         }
         let mut keys = std::collections::HashSet::new();
         for (i, binding) in self.hotkeys.iter().enumerate() {
@@ -197,12 +266,15 @@ fn read_settings(path: &Path) -> Result<Settings, String> {
 fn decode(bytes: &[u8]) -> Result<Settings, String> {
     let value: serde_json::Value =
         serde_json::from_slice(bytes).map_err(|err| format!("Invalid settings JSON: {err}."))?;
+    let invalid = |err: serde_json::Error| format!("Invalid settings: {err}.");
     match value.get("version").and_then(serde_json::Value::as_u64) {
-        Some(1) => {}
-        Some(version) => return Err(format!("Unsupported settings version {version}.")),
-        None => return Err("Settings version is missing or invalid.".into()),
+        Some(1) => serde_json::from_value::<SettingsV1>(value)
+            .map(Settings::from)
+            .map_err(invalid),
+        Some(2) => serde_json::from_value(value).map_err(invalid),
+        Some(version) => Err(format!("Unsupported settings version {version}.")),
+        None => Err("Settings version is missing or invalid.".into()),
     }
-    serde_json::from_slice(bytes).map_err(|err| format!("Invalid settings: {err}."))
 }
 
 #[cfg(test)]
@@ -231,8 +303,24 @@ mod tests {
         settings.hotkeys[1] = "Alt+Control+1".into();
         assert!(settings.validate().is_err());
         settings.hotkeys[1].clear();
-        settings.preview_interval_ms = 0;
+        settings.preview_fps = 0;
         assert!(settings.validate().is_err());
+        settings.preview_fps = 30;
+        settings.layout.insert("slot:1".into(), [40_000, 0]);
+        assert!(settings.validate().is_err());
+    }
+
+    #[test]
+    fn version_1_is_migrated() {
+        let v1 = br#"{"version":1,"title_prefix":"World of Warcraft","hotkeys":["Ctrl+Alt+1","","","","","","","",""],
+            "preview_interval_ms":750,"thumbnail_width":240,"panel_size":[550.0,440.0],"compact":true,
+            "always_on_top":true,"hide_active":true,"hide_panel_when_inactive":true,"pause_previews":false}"#;
+        let settings = decode(v1).unwrap();
+        assert!(settings.validate().is_ok());
+        assert_eq!(settings.version, 2);
+        assert_eq!(settings.hotkeys[0], "Ctrl+Alt+1");
+        assert_eq!(settings.thumbnail_size, [240, 135]);
+        assert!(settings.always_on_top && settings.hide_active && settings.hide_when_inactive);
     }
 
     #[test]

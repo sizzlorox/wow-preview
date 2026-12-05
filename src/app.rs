@@ -1,19 +1,18 @@
 use crate::{
-    config::{SLOTS, Settings, parse_binding},
-    platform::{Backend, Native, Preview, Window, WindowId},
+    config::{DEFAULT_TITLE, SLOTS, Settings, parse_binding},
+    platform::{Rect, ThumbSpec, Window, WindowId},
 };
 use eframe::egui;
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState, hotkey::HotKey};
 use std::{
     collections::{BTreeMap, HashSet},
-    sync::mpsc::{self, Receiver, SyncSender},
+    sync::mpsc::{self, Receiver},
     time::Instant,
 };
 
 pub struct Client {
     pub window: Window,
     pub slot: Option<usize>,
-    pub generation: u64,
 }
 
 #[derive(Default)]
@@ -21,7 +20,6 @@ pub struct Clients {
     pub entries: BTreeMap<WindowId, Client>,
     hidden: HashSet<WindowId>,
     pub suppressed: usize,
-    generation: u64,
 }
 
 pub fn matches_title(title: &str, prefix: &str) -> bool {
@@ -63,13 +61,11 @@ impl Clients {
                     client.slot = next_slot(&mut used);
                 }
             } else {
-                self.generation += 1;
                 self.entries.insert(
                     id,
                     Client {
                         window,
                         slot: next_slot(&mut used),
-                        generation: self.generation,
                     },
                 );
             }
@@ -183,41 +179,98 @@ impl Hotkeys {
     }
 }
 
-pub struct CaptureRequest {
-    pub id: WindowId,
-    pub generation: u64,
-    pub epoch: u64,
-    pub title: String,
-}
-
-pub struct CaptureWorker {
-    pub requests: SyncSender<CaptureRequest>,
-    pub results: Receiver<(CaptureRequest, Result<Preview, String>)>,
-}
-
-impl CaptureWorker {
-    /// Results wake the UI, so it never polls for a pending capture.
-    pub fn start(ctx: &egui::Context) -> std::io::Result<Self> {
-        let ctx = ctx.clone();
-        let (requests, input) = mpsc::sync_channel::<CaptureRequest>(1);
-        let (output, results) = mpsc::sync_channel(1);
-        std::thread::Builder::new()
-            .name("window-preview".into())
-            .spawn(move || {
-                let backend = Native::open();
-                while let Ok(request) = input.recv() {
-                    let result = backend
-                        .as_ref()
-                        .map_err(Clone::clone)
-                        .and_then(|native| native.preview(request.id, &request.title));
-                    if output.send((request, result)).is_err() {
-                        break;
-                    }
-                    ctx.request_repaint();
-                }
-            })?;
-        Ok(Self { requests, results })
+/// Thumbnail positions follow a client by its title when it is unique, otherwise by its hotkey slot.
+/// Unmodified WoW clients share one title, so slots keep their layout stable.
+pub fn layout_key(clients: &Clients, id: WindowId) -> Option<String> {
+    let client = clients.entries.get(&id)?;
+    let title = &client.window.title;
+    let unique = clients
+        .entries
+        .values()
+        .filter(|other| &other.window.title == title)
+        .count()
+        == 1;
+    if unique && !title.eq_ignore_ascii_case(DEFAULT_TITLE) {
+        Some(format!("title:{title}"))
+    } else {
+        client.slot.map(|slot| format!("slot:{}", slot + 1))
     }
+}
+
+/// Clients without a saved position are tiled edge to edge, four per row, like a fresh EVE-O layout.
+pub fn default_position(index: usize, size: [u32; 2]) -> [i32; 2] {
+    let (column, row) = ((index % 4) as i32, (index / 4) as i32);
+    [16 + column * size[0] as i32, 16 + row * size[1] as i32]
+}
+
+/// Snaps a dropped thumbnail's edges to nearby thumbnail edges, as EVE-O Preview does.
+pub fn snap(position: [i32; 2], size: [u32; 2], others: &[Rect]) -> [i32; 2] {
+    let (w, h) = (size[0] as i32, size[1] as i32);
+    let threshold = [(w / 10).max(20), (h / 10).max(20)];
+    let mut best = [None::<(i32, i32)>; 2];
+    for other in others {
+        let (ow, oh) = (other.width as i32, other.height as i32);
+        let candidates = [
+            [other.x, other.x + ow, other.x - w, other.x + ow - w],
+            [other.y, other.y + oh, other.y - h, other.y + oh - h],
+        ];
+        // Only snap along an axis when the rectangles are near each other on the other axis.
+        let near = [
+            position[1] < other.y + oh + threshold[1] && other.y < position[1] + h + threshold[1],
+            position[0] < other.x + ow + threshold[0] && other.x < position[0] + w + threshold[0],
+        ];
+        for axis in 0..2 {
+            if !near[axis] {
+                continue;
+            }
+            for target in candidates[axis] {
+                let distance = (target - position[axis]).abs();
+                if distance <= threshold[axis] && best[axis].is_none_or(|(d, _)| distance < d) {
+                    best[axis] = Some((distance, target));
+                }
+            }
+        }
+    }
+    [
+        best[0].map_or(position[0], |(_, x)| x),
+        best[1].map_or(position[1], |(_, y)| y),
+    ]
+}
+
+/// The thumbnails that should be on screen, in slot order.
+pub fn thumb_specs(clients: &Clients, settings: &Settings) -> Vec<ThumbSpec> {
+    let any_active = clients.entries.values().any(|c| c.window.active);
+    if settings.pause_previews || (settings.hide_when_inactive && !any_active) {
+        return Vec::new();
+    }
+    let size = settings.thumbnail_size.map(u32::from);
+    let mut ordered: Vec<_> = clients.entries.iter().collect();
+    ordered.sort_by_key(|(id, c)| (c.slot.unwrap_or(usize::MAX), **id));
+    ordered
+        .into_iter()
+        .enumerate()
+        .filter(|(_, (_, c))| !(settings.hide_active && c.window.active))
+        .map(|(index, (&id, client))| {
+            let [x, y] = layout_key(clients, id)
+                .and_then(|key| settings.layout.get(&key).copied())
+                .unwrap_or_else(|| default_position(index, size));
+            let slot = client
+                .slot
+                .map_or(String::new(), |n| format!("{} · ", n + 1));
+            ThumbSpec {
+                id,
+                label: format!("{slot}{}", client.window.title),
+                rect: Rect {
+                    x,
+                    y,
+                    width: size[0],
+                    height: size[1],
+                },
+                active: client.window.active,
+                minimized: client.window.minimized,
+            }
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -252,17 +305,70 @@ mod tests {
         clients.reconcile(vec![second.clone(), first.clone()], "Test Client");
         assert_eq!(clients.entries[&first.id].slot, Some(0));
         assert_eq!(clients.entries[&second.id].slot, Some(1));
-        let generation = clients.entries[&second.id].generation;
         clients.reconcile(vec![window(2, "Test Client - Renamed")], "Test Client");
         assert!(!clients.entries.contains_key(&first.id));
         assert_eq!(clients.entries[&second.id].slot, Some(1));
-        assert_eq!(clients.entries[&second.id].generation, generation);
         clients.hide(second.id);
         clients.reconcile(vec![second.clone()], "Test Client");
         assert!(clients.entries.is_empty());
         assert_eq!(clients.suppressed, 1);
         clients.reconcile(vec![], "Test Client");
         clients.reconcile(vec![second.clone()], "Test Client");
-        assert_ne!(clients.entries[&second.id].generation, generation);
+        assert_eq!(clients.entries[&second.id].slot, Some(0));
+    }
+
+    #[test]
+    fn layout_keys_prefer_unique_titles_then_slots() {
+        let mut clients = Clients::default();
+        clients.reconcile(
+            vec![
+                window(1, "World of Warcraft"),
+                window(2, "World of Warcraft"),
+                window(3, "World of Warcraft - Thrall"),
+            ],
+            "World of Warcraft",
+        );
+        let key = |n| layout_key(&clients, WindowId::test_id(n));
+        assert_eq!(key(1).as_deref(), Some("slot:1"));
+        assert_eq!(key(2).as_deref(), Some("slot:2"));
+        assert_eq!(key(3).as_deref(), Some("title:World of Warcraft - Thrall"));
+    }
+
+    #[test]
+    fn dropped_thumbnails_snap_to_neighbours() {
+        let size = [384, 216];
+        let anchor = Rect {
+            x: 100,
+            y: 100,
+            width: 384,
+            height: 216,
+        };
+        // Dropped slightly right of and below the anchor's right edge: docks flush.
+        assert_eq!(snap([495, 110], size, &[anchor]), [484, 100]);
+        // Far away: untouched.
+        assert_eq!(snap([1200, 900], size, &[anchor]), [1200, 900]);
+        // Default tiling is edge to edge.
+        assert_eq!(default_position(5, [384, 216]), [16 + 384, 16 + 216]);
+    }
+
+    #[test]
+    fn specs_respect_visibility_settings_and_saved_layout() {
+        let mut clients = Clients::default();
+        let mut active = window(2, "World of Warcraft");
+        active.active = true;
+        clients.reconcile(
+            vec![window(1, "World of Warcraft"), active],
+            "World of Warcraft",
+        );
+        let mut settings = Settings::default();
+        settings.layout.insert("slot:1".into(), [700, 50]);
+        let specs = thumb_specs(&clients, &settings);
+        assert_eq!(specs.len(), 2);
+        assert_eq!([specs[0].rect.x, specs[0].rect.y], [700, 50]);
+        assert!(specs[1].active && specs[1].label.starts_with("2 · "));
+        settings.hide_active = true;
+        assert_eq!(thumb_specs(&clients, &settings).len(), 1);
+        settings.pause_previews = true;
+        assert!(thumb_specs(&clients, &settings).is_empty());
     }
 }
