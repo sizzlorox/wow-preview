@@ -2,7 +2,19 @@
 
 A Rust desktop panel for finding, previewing, and switching between windowed World of Warcraft clients. No account setup is required.
 
-## Run and use
+## Download
+
+Get the latest build from [**Releases**](https://github.com/sizzlorox/wow-preview/releases/latest):
+
+| Platform | Package | Install |
+| --- | --- | --- |
+| Windows 10/11 (x64) | `wow-preview-<version>-windows-x64.exe` (or `.zip`) | Portable; just run it. SmartScreen may warn because the build is unsigned: **More info → Run anyway**. |
+| macOS 14+ (Apple silicon and Intel) | `wow-preview-<version>-macos-universal.dmg` (or `.zip`) | Drag **WoW Preview** to Applications. The app is ad-hoc signed, not notarized: right-click → **Open** the first time, or run `xattr -dr com.apple.quarantine "/Applications/WoW Preview.app"`. |
+| Linux x64 (Ubuntu 24.04+, X11 session) | `wow-preview_<version>_amd64.deb` or `wow-preview-<version>-linux-x64.tar.gz` | `sudo apt install ./wow-preview_<version>_amd64.deb`, or extract the archive and run `./wow-preview`. |
+
+Each release includes `SHA256SUMS`; check a download with `sha256sum --check --ignore-missing SHA256SUMS`.
+
+## Build from source
 
 Install stable Rust with Cargo (minimum Rust 1.88). On Windows, use the MSVC Rust toolchain and Visual Studio C++ Build Tools. On macOS, install the Xcode command-line tools with a macOS 14+ SDK. On Linux, use a desktop with OpenGL/EGL and the X11 or Wayland client libraries; the window-management features need an **X11 login session**.
 
@@ -11,6 +23,8 @@ On Ubuntu, install `libxkbcommon-x11-0`, `libegl1`, `libgl1`, and `libgl1-mesa-d
 ```sh
 cargo run --locked
 ```
+
+## Use
 
 1. Start your clients in windowed or borderless mode. The default filter matches `World of Warcraft` exactly or before a delimiter, for example `World of Warcraft - …`. Change the prefix in **Settings** for other titles. A match is only a candidate, not proof that the window belongs to WoW.
 2. Click a thumbnail or **Focus** to ask the OS to activate that window. Where supported, you can minimize an inactive candidate explicitly and click **Restore / focus** to bring it back. **Hide** removes an unrelated window for the current session; **Show hidden candidates** reverses that.
@@ -57,4 +71,4 @@ xvfb-run -a env -u WAYLAND_DISPLAY XDG_SESSION_TYPE=x11 \
 
 For a manual check, give two ordinary windows titles matching the configured prefix. Confirm each card shows the correct window while overlapped, focus it via its card and hotkey, minimize/restore where available, and close it during a refresh. Repeat with mixed display scaling and with capture permission denied. With several windows open, compare CPU and memory in the OS monitor before and after pausing previews. Verify that focus changes do not type or click anything into either test window.
 
-Tag builds (`v*`) produce per-platform binaries and `SHA256SUMS` in GitHub Actions artifacts. Verify the checksum against the file from the same run. These artifacts are not code-signed or notarized.
+To publish a release, bump `version` in `Cargo.toml` (and run `cargo check` to update `Cargo.lock`), merge to `main`, then either run the **Release** workflow from the Actions tab (it creates the `v<version>` tag) or push that tag yourself. `.github/workflows/release.yml` checks that the tag matches `Cargo.toml`, runs the tests, builds the packages with `.github/scripts/package.sh` on Windows, macOS and Linux, uploads them with `SHA256SUMS` to a draft release, and publishes it. Versions containing `-` (for example `0.2.0-rc.1`) become pre-releases. Pull requests that change the packaging run the same builds as a dry run and keep the packages as workflow artifacts. Packages are not code-signed or notarized.
