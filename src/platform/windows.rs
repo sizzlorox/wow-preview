@@ -14,7 +14,7 @@ use windows_sys::{
         },
         UI::WindowsAndMessaging::{
             EnumWindows, GW_OWNER, GetForegroundWindow, GetWindow, GetWindowTextW,
-            GetWindowThreadProcessId, IsIconic, IsWindowVisible, SW_MINIMIZE, SW_RESTORE,
+            GetWindowThreadProcessId, IsIconic, IsWindowVisible, SW_RESTORE, SW_SHOWMINNOACTIVE,
             SetForegroundWindow, ShowWindowAsync,
         },
     },
@@ -156,7 +156,7 @@ impl Backend for Native {
                     }
                 }
                 Action::Minimize => {
-                    if ShowWindowAsync(handle, SW_MINIMIZE) == 0 {
+                    if ShowWindowAsync(handle, SW_SHOWMINNOACTIVE) == 0 {
                         return Err("Windows refused the minimize request.".into());
                     }
                 }

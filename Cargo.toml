@@ -23,6 +23,10 @@ tray-icon = { version = "=0.24.2", default-features = false }
 [target.'cfg(target_os = "windows")'.dependencies]
 windows-sys = { version = "=0.61.2", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Graphics_Dwm", "Win32_Storage_Xps", "Win32_System_Com", "Win32_System_LibraryLoader", "Win32_System_SystemServices", "Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging"] }
 
+# Resource compilers (rc.exe) only exist on Windows hosts.
+[target.'cfg(windows)'.build-dependencies]
+embed-resource = "=3.0.12"
+
 [build-dependencies]
 cc = "=1.13.0"
 

@@ -153,6 +153,11 @@ impl Hotkeys {
             {
                 match manager.register(key) {
                     Ok(()) => self.registered[i] = Some(key),
+                    Err(global_hotkey::Error::AlreadyRegistered(_)) => {
+                        self.errors[i] = Some(
+                            "Another app, or another running WoW Preview, already uses this combination. Close it or choose a different one.".into(),
+                        )
+                    }
                     Err(error) => self.errors[i] = Some(format!("Cannot register: {error}")),
                 }
             }
