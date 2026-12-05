@@ -6,8 +6,10 @@ use crate::{
         Action, Backend, MAX_THUMBNAIL, MIN_THUMBNAIL, Native, NativeThumbnails, ThumbEvent,
         ThumbStyle, Thumbnails, WindowId,
     },
+    tray::{self, MenuState, Tray},
 };
-use eframe::egui::{self, Color32, RichText};
+use eframe::egui::{self, Color32, RichText, ViewportCommand};
+use raw_window_handle::HasWindowHandle;
 use std::{
     sync::Arc,
     time::{Duration, Instant},
@@ -21,6 +23,11 @@ pub struct Panel {
     thumbnails: Result<NativeThumbnails, String>,
     clients: Clients,
     hotkeys: Hotkeys,
+    tray: Result<Tray, String>,
+    /// The panel is hidden and only reachable from the tray icon.
+    in_tray: bool,
+    was_minimized: bool,
+    start_in_tray: bool,
     last_scan: Option<Instant>,
     discovery_error: Option<String>,
     config_notice: Option<String>,
@@ -68,14 +75,29 @@ impl Panel {
         } else {
             Err("Desktop window management is unavailable in this session.".into())
         };
+        let tray = if backend.is_ok() {
+            Tray::open(
+                ctx,
+                MenuState {
+                    panel_hidden: false,
+                    thumbnails_paused: settings.pause_previews,
+                },
+            )
+        } else {
+            Err("Desktop window management is unavailable in this session.".into())
+        };
         Self {
             store,
+            start_in_tray: settings.start_in_tray,
             draft: settings.clone(),
             settings,
             backend,
             thumbnails,
             clients: Clients::default(),
             hotkeys,
+            tray,
+            in_tray: false,
+            was_minimized: false,
             last_scan: None,
             discovery_error: None,
             config_notice,
@@ -250,6 +272,97 @@ impl Panel {
         self.settings.pause_previews = !self.settings.pause_previews;
         self.draft.pause_previews = self.settings.pause_previews;
         self.persist();
+    }
+
+    /// Whether the panel can be hidden in the tray right now.
+    fn tray_ready(&self, frame: &eframe::Frame) -> bool {
+        self.backend.is_ok()
+            && self.tray.as_ref().is_ok_and(Tray::available)
+            && frame
+                .window_handle()
+                .is_ok_and(|handle| Native::can_hide_panel(handle.as_raw()))
+    }
+
+    fn set_in_tray(&mut self, ctx: &egui::Context, frame: &eframe::Frame, in_tray: bool) {
+        if !in_tray && !self.in_tray {
+            ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd(ViewportCommand::Focus);
+            return;
+        }
+        if in_tray == self.in_tray {
+            return;
+        }
+        if in_tray && !self.tray_ready(frame) {
+            self.action_status =
+                Some("The system tray is unavailable, so the panel stays open.".into());
+            return;
+        }
+        let result = self
+            .backend
+            .as_ref()
+            .map_err(Clone::clone)
+            .and_then(|backend| {
+                let handle = frame.window_handle().map_err(|e| e.to_string())?;
+                backend.set_panel_in_tray(handle.as_raw(), in_tray)
+            });
+        // Bringing the panel back must not fail, even if its taskbar button cannot be restored.
+        if in_tray && result.is_err() {
+            self.action_status = result.err();
+            return;
+        }
+        self.action_status = result.err();
+        self.in_tray = in_tray;
+        if !in_tray {
+            ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+            ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd(ViewportCommand::Focus);
+        } else if Native::TRAY_KEEPS_PANEL_MINIMIZED {
+            ctx.send_viewport_cmd(ViewportCommand::Minimized(true));
+        } else {
+            ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+        }
+    }
+
+    fn tray_events(&mut self, ctx: &egui::Context, frame: &eframe::Frame, minimized: bool) {
+        let commands = self.tray.as_ref().map(Tray::commands).unwrap_or_default();
+        for command in commands {
+            match command {
+                tray::Command::ShowPanel => self.set_in_tray(ctx, frame, false),
+                tray::Command::TogglePanel => self.set_in_tray(ctx, frame, !self.in_tray),
+                tray::Command::ToggleThumbnails => self.toggle_thumbnails(),
+                tray::Command::Quit => ctx.send_viewport_cmd(ViewportCommand::Close),
+            }
+        }
+        // Commands from the first frame run after eframe shows the window, so this is not undone.
+        if std::mem::take(&mut self.start_in_tray) {
+            if self.tray_ready(frame) {
+                self.set_in_tray(ctx, frame, true);
+            } else {
+                ctx.send_viewport_cmd(ViewportCommand::Minimized(true));
+            }
+        } else if minimized
+            && !self.was_minimized
+            && !self.in_tray
+            && self.settings.minimize_to_tray
+            && self.tray_ready(frame)
+        {
+            self.set_in_tray(ctx, frame, true);
+        } else if self.in_tray
+            && (!self.tray.as_ref().is_ok_and(Tray::available)
+                || (Native::TRAY_KEEPS_PANEL_MINIMIZED && self.was_minimized && !minimized))
+        {
+            // Never leave the panel hidden without a tray icon, and follow a restore from
+            // elsewhere such as Alt+Tab.
+            self.set_in_tray(ctx, frame, false);
+        }
+        self.was_minimized = minimized;
+        let state = MenuState {
+            panel_hidden: self.in_tray,
+            thumbnails_paused: self.settings.pause_previews,
+        };
+        if let Ok(tray) = &mut self.tray {
+            tray.set_state(state);
+        }
     }
 
     fn open_settings(&mut self, tab: Tab) {
@@ -600,6 +713,25 @@ impl Panel {
         );
         ui.checkbox(&mut self.draft.lock_positions, "Lock thumbnail positions");
         ui.checkbox(&mut self.draft.always_on_top, "Keep this panel on top");
+        ui.add_space(4.);
+        let tray_error = match &self.tray {
+            Err(error) => Some(error.as_str()),
+            Ok(tray) if !tray.available() => Some("The system tray has gone away."),
+            Ok(_) => None,
+        };
+        ui.add_enabled_ui(tray_error.is_none(), |ui| {
+            ui.checkbox(
+                &mut self.draft.minimize_to_tray,
+                "Minimize this panel to the system tray",
+            );
+            ui.checkbox(
+                &mut self.draft.start_in_tray,
+                "Start with this panel in the system tray",
+            );
+        });
+        let note =
+            tray_error.unwrap_or("Click the tray icon or use its menu to show the panel again.");
+        ui.label(RichText::new(note).small().color(theme::MUTED));
     }
 
     fn hotkey_settings_ui(&mut self, ui: &mut egui::Ui) {
@@ -685,7 +817,7 @@ impl Panel {
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.monospace(format!(
-                        "OS: {}\nDiscovery: {}\nVisible candidates: {}\nLive thumbnails: {}",
+                        "OS: {}\nDiscovery: {}\nVisible candidates: {}\nLive thumbnails: {}\nSystem tray: {}",
                         std::env::consts::OS,
                         if self.discovery_error.is_some() {
                             "unavailable"
@@ -694,6 +826,11 @@ impl Panel {
                         },
                         self.clients.entries.len(),
                         if self.thumbnails.is_ok() {
+                            "available"
+                        } else {
+                            "unavailable"
+                        },
+                        if self.tray.as_ref().is_ok_and(Tray::available) {
                             "available"
                         } else {
                             "unavailable"
@@ -722,7 +859,7 @@ fn display_name<'a>(title: &'a str, prefix: &str) -> &'a str {
 }
 
 impl eframe::App for Panel {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         let now = Instant::now();
         if self
             .last_scan
@@ -749,6 +886,7 @@ impl eframe::App for Panel {
                 viewport.inner_rect.map(|r| r.size()),
             )
         });
+        self.tray_events(ctx, frame, minimized);
         if !minimized
             && let Some(size) = viewport_size
             && size.is_finite()

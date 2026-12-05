@@ -13,6 +13,8 @@ mod windows;
 #[cfg(target_os = "windows")]
 pub use windows::{Native, NativeThumbnails};
 
+use raw_window_handle::RawWindowHandle;
+
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct WindowId {
     native: usize,
@@ -43,10 +45,20 @@ pub enum Action {
 pub trait Backend: Sized {
     const GUIDANCE: &'static str;
     const CAN_MINIMIZE: bool;
+    /// eframe stops running a hidden window on Windows, so a panel in the tray stays minimized instead.
+    const TRAY_KEEPS_PANEL_MINIMIZED: bool = false;
 
     fn open() -> Result<Self, String>;
     fn windows(&self) -> Result<Vec<Window>, String>;
     fn act(&self, id: WindowId, action: Action) -> Result<(), String>;
+
+    /// Whether the panel can be hidden in the tray while the app keeps running.
+    fn can_hide_panel(_panel: RawWindowHandle) -> bool {
+        true
+    }
+    /// Removes the panel from the taskbar or Dock, or returns it there.
+    /// The window itself is hidden and shown with viewport commands.
+    fn set_panel_in_tray(&self, panel: RawWindowHandle, in_tray: bool) -> Result<(), String>;
 
     #[cfg(target_os = "macos")]
     fn request_capture_permission(&self);

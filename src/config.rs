@@ -28,6 +28,10 @@ pub struct Settings {
     pub hotkeys: [String; SLOTS],
     pub panel_size: [f32; 2],
     pub always_on_top: bool,
+    /// Minimizing the panel hides it in the system tray instead of the taskbar.
+    pub minimize_to_tray: bool,
+    /// Start with the panel hidden in the system tray.
+    pub start_in_tray: bool,
     /// Do not show a thumbnail for the client that currently has focus.
     pub hide_active: bool,
     /// Hide all thumbnails while no candidate has focus.
@@ -57,6 +61,8 @@ impl Default for Settings {
             hotkeys: Default::default(),
             panel_size: [460., 620.],
             always_on_top: false,
+            minimize_to_tray: false,
+            start_in_tray: false,
             hide_active: false,
             hide_when_inactive: false,
             pause_previews: false,

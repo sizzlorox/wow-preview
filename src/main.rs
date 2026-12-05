@@ -5,6 +5,7 @@ mod app;
 mod config;
 mod platform;
 mod theme;
+mod tray;
 mod ui;
 
 use eframe::egui;
@@ -16,11 +17,16 @@ fn main() -> eframe::Result {
             .with_inner_size(settings.panel_size)
             .with_min_inner_size([360., 240.])
             .with_max_inner_size([3840., 2160.])
-            .with_window_level(ui::level(settings.always_on_top)),
+            .with_window_level(ui::level(settings.always_on_top))
+            .with_icon(egui::IconData {
+                rgba: tray::icon_rgba(64),
+                width: 64,
+                height: 64,
+            }),
         ..Default::default()
     };
     eframe::run_native(
-        "WoW Preview & Switcher",
+        tray::TITLE,
         options,
         Box::new(move |cc| {
             Ok(Box::new(ui::Panel::new(
