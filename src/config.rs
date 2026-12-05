@@ -55,7 +55,7 @@ impl Default for Settings {
             version: VERSION,
             title_prefix: DEFAULT_TITLE.into(),
             hotkeys: Default::default(),
-            panel_size: [420., 520.],
+            panel_size: [460., 620.],
             always_on_top: false,
             hide_active: false,
             hide_when_inactive: false,
