@@ -4,6 +4,7 @@
 mod app;
 mod config;
 mod platform;
+mod theme;
 mod ui;
 
 use eframe::egui;

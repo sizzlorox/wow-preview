@@ -39,6 +39,10 @@ pub struct Settings {
     pub preview_fps: u8,
     pub show_labels: bool,
     pub highlight_active: bool,
+    /// Border color of the active client's thumbnail.
+    pub highlight_color: [u8; 3],
+    /// Border width in pixels, 0..=10; 0 disables the border.
+    pub highlight_width: u8,
     pub lock_positions: bool,
     /// Screen positions of thumbnails, keyed by `app::layout_key`.
     pub layout: BTreeMap<String, [i32; 2]>,
@@ -50,7 +54,7 @@ impl Default for Settings {
             version: VERSION,
             title_prefix: DEFAULT_TITLE.into(),
             hotkeys: Default::default(),
-            panel_size: [420., 520.],
+            panel_size: [460., 620.],
             always_on_top: false,
             hide_active: false,
             hide_when_inactive: false,
@@ -60,6 +64,8 @@ impl Default for Settings {
             preview_fps: 30,
             show_labels: true,
             highlight_active: true,
+            highlight_color: [173, 255, 47],
+            highlight_width: 3,
             lock_positions: false,
             layout: BTreeMap::new(),
         }
@@ -139,11 +145,12 @@ impl Settings {
             || !THUMBNAIL_HEIGHT.contains(&self.thumbnail_size[1])
             || !(20..=100).contains(&self.thumbnail_opacity)
             || !(1..=60).contains(&self.preview_fps)
+            || self.highlight_width > 10
             || !(360.0..=3840.).contains(&self.panel_size[0])
             || !(240.0..=2160.).contains(&self.panel_size[1])
         {
             return Err(
-                "Thumbnail size, opacity, frame rate, or panel size is out of range.".into(),
+                "Thumbnail size, opacity, frame rate, highlight width, or panel size is out of range.".into(),
             );
         }
         if self.layout.len() > MAX_LAYOUT_ENTRIES

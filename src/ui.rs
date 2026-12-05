@@ -1,3 +1,4 @@
+use crate::theme::{self, Tone};
 use crate::{
     app::{Clients, Hotkeys, layout_key, matches_title, snap, thumb_specs},
     config::{Settings, Store, THUMBNAIL_HEIGHT, THUMBNAIL_WIDTH},
@@ -6,7 +7,7 @@ use crate::{
         ThumbStyle, Thumbnails, WindowId,
     },
 };
-use eframe::egui::{self, RichText};
+use eframe::egui::{self, Color32, RichText};
 use std::{
     sync::Arc,
     time::{Duration, Instant},
@@ -26,6 +27,16 @@ pub struct Panel {
     settings_error: Option<String>,
     action_status: Option<String>,
     observed_size: Option<[f32; 2]>,
+    settings_open: bool,
+    diagnostics_open: bool,
+    tab: Tab,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Tab {
+    Thumbnails,
+    Behavior,
+    Hotkeys,
 }
 
 const SCAN_INTERVAL: Duration = Duration::from_millis(500);
@@ -47,6 +58,7 @@ impl Panel {
         settings: Settings,
         config_notice: Option<String>,
     ) -> Self {
+        theme::apply(ctx);
         let backend = Native::open();
         let mut hotkeys = Hotkeys::new(backend.is_ok(), ctx);
         hotkeys.apply(&settings);
@@ -70,6 +82,9 @@ impl Panel {
             settings_error: None,
             action_status: None,
             observed_size: None,
+            settings_open: false,
+            diagnostics_open: false,
+            tab: Tab::Thumbnails,
         }
     }
 
@@ -182,6 +197,8 @@ impl Panel {
                 opacity: self.settings.thumbnail_opacity,
                 show_label: self.settings.show_labels,
                 highlight_active: self.settings.highlight_active,
+                highlight_rgb: self.settings.highlight_color,
+                highlight_width: self.settings.highlight_width,
                 locked: self.settings.lock_positions,
                 max_fps: self.settings.preview_fps,
             },
@@ -209,47 +226,159 @@ impl Panel {
         self.scan(Instant::now());
     }
 
-    fn settings_ui(&mut self, ui: &mut egui::Ui) {
-        ui.collapsing("Settings", |ui| {
-            ui.label("Title prefix (exact, or followed by a delimiter such as “ - ”):");
-            ui.add(egui::TextEdit::singleline(&mut self.draft.title_prefix).char_limit(128));
-            ui.separator();
-            ui.label(RichText::new("Thumbnails").strong());
-            let [w, h] = &mut self.draft.thumbnail_size;
-            ui.add(egui::Slider::new(w, THUMBNAIL_WIDTH).suffix(" px").text("Width"));
-            ui.add(egui::Slider::new(h, THUMBNAIL_HEIGHT).suffix(" px").text("Height"));
-            ui.add(egui::Slider::new(&mut self.draft.thumbnail_opacity, 20..=100).suffix(" %").text("Opacity"));
-            ui.add(egui::Slider::new(&mut self.draft.preview_fps, 1..=60).suffix(" fps").text("Max refresh (Linux/macOS)"));
-            ui.checkbox(&mut self.draft.show_labels, "Show client name on thumbnails");
-            ui.checkbox(&mut self.draft.highlight_active, "Highlight the active client");
-            ui.checkbox(&mut self.draft.hide_active, "Hide the active client's thumbnail");
-            ui.checkbox(&mut self.draft.hide_when_inactive, "Hide thumbnails when no client is active");
-            ui.checkbox(&mut self.draft.lock_positions, "Lock thumbnail positions");
-            if ui.button("Reset thumbnail layout").clicked() {
-                self.settings.layout.clear();
-                self.persist();
+    fn toggle_thumbnails(&mut self) {
+        self.settings.pause_previews = !self.settings.pause_previews;
+        self.draft.pause_previews = self.settings.pause_previews;
+        self.persist();
+    }
+
+    fn open_settings(&mut self, tab: Tab) {
+        self.settings_open = true;
+        self.tab = tab;
+    }
+
+    fn header_ui(&mut self, ui: &mut egui::Ui) {
+        let count = match self.clients.entries.len() {
+            1 => "1 client".to_owned(),
+            n => format!("{n} clients"),
+        };
+        let (dot, state) = if self.discovery_error.is_some() {
+            (theme::ERROR, "discovery unavailable")
+        } else if self.thumbnails.is_err() {
+            (theme::WARN, "thumbnails unavailable")
+        } else if self.settings.pause_previews {
+            (theme::MUTED, "thumbnails hidden")
+        } else {
+            (theme::ACCENT, "thumbnails live")
+        };
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let label = if self.settings.pause_previews {
+                "Show thumbnails"
+            } else {
+                "Hide thumbnails"
+            };
+            if ui
+                .add(theme::primary_button(label))
+                .on_hover_text("Show or hide all floating thumbnails")
+                .clicked()
+            {
+                self.toggle_thumbnails();
             }
-            ui.separator();
-            ui.checkbox(&mut self.draft.always_on_top, "Keep this panel on top");
-            ui.collapsing("Global hotkeys (optional)", |ui| {
-                ui.label("Example: Ctrl+Alt+1. Blank disables a slot. Hotkeys may be reserved by your OS.");
-                for (i, key) in self.draft.hotkeys.iter_mut().enumerate() {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(format!("Slot {}", i + 1));
-                        ui.add(egui::TextEdit::singleline(key).char_limit(80).desired_width(140.));
-                        if let Some(error) = &self.hotkeys.errors[i] {
-                            ui.colored_label(ui.visuals().error_fg_color, error);
-                        }
-                    });
+            ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
+                ui.spacing_mut().item_spacing.y = 2.;
+                let title = RichText::new("WoW Preview & Switcher")
+                    .heading()
+                    .strong()
+                    .color(Color32::WHITE);
+                ui.add(egui::Label::new(title).truncate());
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 5.;
+                    theme::dot(ui, dot);
+                    let status = RichText::new(format!("{count} · {state}"))
+                        .small()
+                        .color(theme::MUTED);
+                    ui.add(egui::Label::new(status).truncate());
+                });
+            });
+        });
+    }
+
+    fn banners_ui(&mut self, ui: &mut egui::Ui) {
+        if let Some(notice) = &self.config_notice {
+            theme::banner(ui, Tone::Info, notice, |_| {});
+        }
+        if let Err(error) = &self.thumbnails {
+            theme::banner(ui, Tone::Warn, error, |_| {});
+        }
+        if self.hotkeys.errors.iter().any(Option::is_some) {
+            let mut review = false;
+            theme::banner(ui, Tone::Warn, "Some hotkeys are unavailable.", |ui| {
+                review = ui.link("Review hotkeys").clicked();
+            });
+            if review {
+                self.open_settings(Tab::Hotkeys);
+            }
+        }
+        if let Some(status) = &self.action_status {
+            theme::banner(ui, Tone::Error, status, |_| {});
+        }
+    }
+
+    fn clients_ui(&mut self, ui: &mut egui::Ui, displayed: &[(Option<usize>, WindowId)]) {
+        ui.horizontal(|ui| {
+            theme::caption(ui, "Clients");
+            theme::pill(
+                ui,
+                displayed.len().to_string(),
+                theme::CARD_BORDER,
+                theme::TEXT,
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if self.clients.suppressed > 0
+                    && ui
+                        .small_button(format!("Show hidden ({})", self.clients.suppressed))
+                        .clicked()
+                {
+                    self.clients.unhide();
+                    self.last_scan = None;
+                }
+                #[cfg(target_os = "macos")]
+                if ui.small_button("Request Screen Recording access").clicked()
+                    && let Ok(backend) = &self.backend
+                {
+                    backend.request_capture_permission();
+                    self.last_scan = None;
                 }
             });
-            if ui.button("Apply and save").clicked() {
-                self.save(&ui.ctx().clone());
-            }
-            if let Some(error) = &self.settings_error {
-                ui.colored_label(ui.visuals().error_fg_color, error);
-            }
         });
+        if let Some(error) = &self.discovery_error {
+            theme::banner(ui, Tone::Error, error, |_| {});
+        } else if displayed.is_empty() {
+            let mut change = false;
+            theme::card(false).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.vertical_centered(|ui| {
+                    ui.add_space(4.);
+                    ui.label(
+                        RichText::new("No WoW clients found")
+                            .strong()
+                            .color(Color32::WHITE),
+                    );
+                    ui.label(
+                        RichText::new(format!(
+                            "Start World of Warcraft in windowed mode. Windows are matched by the title prefix “{}”.",
+                            self.settings.title_prefix
+                        ))
+                        .small()
+                        .color(theme::MUTED),
+                    );
+                    change = ui.link("Change title prefix").clicked();
+                    ui.add_space(4.);
+                });
+            });
+            if change {
+                self.open_settings(Tab::Behavior);
+            }
+        } else {
+            for &(_, id) in displayed {
+                if !self.clients.entries.contains_key(&id) {
+                    continue;
+                }
+                let (action, hidden) = self.client_ui(ui, id);
+                if hidden {
+                    self.clients.hide(id);
+                } else if let Some(action) = action {
+                    self.perform(id, action);
+                }
+            }
+        }
+        ui.label(
+            RichText::new(
+                "Left-click focus · Ctrl+click minimize · Right-drag move · Left+Right drag resize",
+            )
+            .small()
+            .color(theme::MUTED),
+        );
     }
 
     fn client_ui(&self, ui: &mut egui::Ui, id: WindowId) -> (Option<Action>, bool) {
@@ -257,41 +386,316 @@ impl Panel {
         let window = &client.window;
         let mut action = None;
         let mut hidden = false;
-        egui::Frame::group(ui.style()).show(ui, |ui| {
+        let (status, color) = if window.minimized {
+            ("Minimized", theme::WARN)
+        } else if window.active {
+            ("Active", theme::ACCENT)
+        } else {
+            ("Inactive", theme::MUTED)
+        };
+        let mut actions = |ui: &mut egui::Ui| {
+            hidden = ui
+                .small_button("Hide")
+                .on_hover_text("Remove from this list until “Show hidden” is used")
+                .clicked();
+            if Native::CAN_MINIMIZE
+                && !window.minimized
+                && !window.active
+                && ui.small_button("Minimize").clicked()
+            {
+                action = Some(Action::Minimize);
+            }
+            if ui
+                .small_button(if window.minimized { "Restore" } else { "Focus" })
+                .clicked()
+            {
+                action = Some(Action::Focus);
+            }
+        };
+        theme::card(window.active).show(ui, |ui| {
             ui.set_width(ui.available_width());
+            let narrow = ui.available_width() < 400.;
             ui.horizontal(|ui| {
                 let slot = client.slot.map_or("–".into(), |n| format!("{}", n + 1));
-                ui.label(RichText::new(slot).strong().monospace());
-                let status = if window.minimized {
-                    "Minimized"
-                } else if window.active {
-                    "Active"
+                let (fill, text) = if window.active {
+                    (theme::ACCENT, theme::ON_ACCENT)
                 } else {
-                    "Inactive"
+                    (theme::CARD_BORDER, theme::TEXT)
                 };
-                ui.add(egui::Label::new(&window.title).truncate())
-                    .on_hover_text(&window.title);
+                theme::pill(ui, slot, fill, text);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    hidden = ui.small_button("Hide").clicked();
-                    if Native::CAN_MINIMIZE
-                        && !window.minimized
-                        && !window.active
-                        && ui.small_button("Minimize").clicked()
-                    {
-                        action = Some(Action::Minimize);
+                    if !narrow {
+                        actions(ui);
                     }
-                    if ui
-                        .small_button(if window.minimized { "Restore" } else { "Focus" })
-                        .clicked()
-                    {
-                        action = Some(Action::Focus);
-                    }
-                    ui.weak(status);
+                    theme::pill(ui, status, color.gamma_multiply(0.15), color);
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        let name = display_name(&window.title, &self.settings.title_prefix);
+                        let name = RichText::new(name).color(if window.active {
+                            Color32::WHITE
+                        } else {
+                            theme::TEXT
+                        });
+                        ui.add(egui::Label::new(name).truncate())
+                            .on_hover_text(&window.title);
+                    });
                 });
             });
+            if narrow {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), actions);
+            }
         });
         (action, hidden)
     }
+
+    fn settings_ui(&mut self, ui: &mut egui::Ui) {
+        let dirty = self.draft != self.settings;
+        let note = dirty.then_some(("unsaved", theme::WARN));
+        theme::disclosure(ui, &mut self.settings_open, "Settings", note);
+        if !self.settings_open {
+            return;
+        }
+        let hotkey_errors = self.hotkeys.errors.iter().any(Option::is_some);
+        theme::card(false).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal_wrapped(|ui| {
+                for (tab, name) in [
+                    (Tab::Thumbnails, "Thumbnails"),
+                    (Tab::Behavior, "Behavior"),
+                    (
+                        Tab::Hotkeys,
+                        if hotkey_errors {
+                            "Hotkeys ⚠"
+                        } else {
+                            "Hotkeys"
+                        },
+                    ),
+                ] {
+                    ui.selectable_value(&mut self.tab, tab, name);
+                }
+            });
+            ui.separator();
+            match self.tab {
+                Tab::Thumbnails => self.thumbnail_settings_ui(ui),
+                Tab::Behavior => self.behavior_settings_ui(ui),
+                Tab::Hotkeys => self.hotkey_settings_ui(ui),
+            }
+        });
+        if !dirty && self.settings_error.is_none() {
+            self.apply_bar_ui(ui);
+        }
+    }
+
+    fn thumbnail_settings_ui(&mut self, ui: &mut egui::Ui) {
+        let hint = |ui: &mut egui::Ui, text: &str| {
+            ui.label(RichText::new(text).small().color(theme::MUTED));
+        };
+        ui.spacing_mut().slider_width = (ui.available_width() - 170.).clamp(70., 260.);
+        egui::Grid::new("thumbnail_settings")
+            .num_columns(2)
+            .spacing([12., 6.])
+            .show(ui, |ui| {
+                let [w, h] = &mut self.draft.thumbnail_size;
+                ui.label("Width");
+                ui.add(egui::Slider::new(w, THUMBNAIL_WIDTH).suffix(" px"));
+                ui.end_row();
+                ui.label("Height");
+                ui.add(egui::Slider::new(h, THUMBNAIL_HEIGHT).suffix(" px"));
+                ui.end_row();
+                ui.label("");
+                hint(ui, "or drag with left+right mouse on a thumbnail");
+                ui.end_row();
+                ui.label("Opacity");
+                ui.add(egui::Slider::new(&mut self.draft.thumbnail_opacity, 20..=100).suffix(" %"));
+                ui.end_row();
+                ui.label("");
+                hint(ui, "Linux X11 needs a running compositor for opacity");
+                ui.end_row();
+                ui.label("Max refresh")
+                    .on_hover_text("Applies to Linux and macOS thumbnails");
+                ui.add(egui::Slider::new(&mut self.draft.preview_fps, 1..=60).suffix(" fps"));
+                ui.end_row();
+            });
+        ui.add_space(4.);
+        ui.checkbox(
+            &mut self.draft.show_labels,
+            "Show client name on thumbnails",
+        );
+        ui.checkbox(
+            &mut self.draft.highlight_active,
+            "Highlight the active client",
+        );
+        ui.add_enabled_ui(self.draft.highlight_active, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.add_space(ui.spacing().icon_width + ui.spacing().icon_spacing);
+                ui.label("Border");
+                ui.color_edit_button_srgb(&mut self.draft.highlight_color)
+                    .on_hover_text("Highlight color");
+                ui.add(
+                    egui::Slider::new(&mut self.draft.highlight_width, 0..=10)
+                        .suffix(" px")
+                        .custom_formatter(|v, _| {
+                            if v == 0. {
+                                "off".into()
+                            } else {
+                                format!("{v}")
+                            }
+                        }),
+                )
+                .on_hover_text("Border width; 0 disables the border");
+            });
+        });
+        ui.add_space(4.);
+        ui.horizontal_wrapped(|ui| {
+            if ui.button("Reset thumbnail layout").clicked() {
+                self.settings.layout.clear();
+                self.persist();
+            }
+            hint(ui, "Forgets saved positions; applies immediately.");
+        });
+    }
+
+    fn behavior_settings_ui(&mut self, ui: &mut egui::Ui) {
+        ui.label("Client title prefix");
+        ui.add(
+            egui::TextEdit::singleline(&mut self.draft.title_prefix)
+                .char_limit(128)
+                .desired_width(f32::INFINITY),
+        );
+        ui.label(
+            RichText::new("Matches exactly, or followed by a delimiter such as “ - ”.")
+                .small()
+                .color(theme::MUTED),
+        );
+        ui.add_space(4.);
+        ui.checkbox(
+            &mut self.draft.hide_active,
+            "Hide the active client's thumbnail",
+        );
+        ui.checkbox(
+            &mut self.draft.hide_when_inactive,
+            "Hide thumbnails when no client is active",
+        );
+        ui.checkbox(&mut self.draft.lock_positions, "Lock thumbnail positions");
+        ui.checkbox(&mut self.draft.always_on_top, "Keep this panel on top");
+    }
+
+    fn hotkey_settings_ui(&mut self, ui: &mut egui::Ui) {
+        ui.label(
+            RichText::new(
+                "Focus a client by slot, e.g. Ctrl+Alt+1. Leave blank to disable. Your OS may reserve some combinations.",
+            )
+            .small()
+            .color(theme::MUTED),
+        );
+        ui.add_space(4.);
+        egui::Grid::new("hotkey_settings")
+            .num_columns(2)
+            .spacing([10., 6.])
+            .show(ui, |ui| {
+                for (i, key) in self.draft.hotkeys.iter_mut().enumerate() {
+                    let error = &self.hotkeys.errors[i];
+                    let fill = if error.is_some() {
+                        theme::ERROR.gamma_multiply(0.2)
+                    } else {
+                        theme::CARD_BORDER
+                    };
+                    theme::pill(ui, format!("{}", i + 1), fill, theme::TEXT);
+                    ui.add(
+                        egui::TextEdit::singleline(key)
+                            .char_limit(80)
+                            .hint_text("Not set")
+                            .desired_width(ui.available_width().min(220.)),
+                    );
+                    ui.end_row();
+                    if let Some(error) = error {
+                        ui.label("");
+                        ui.label(RichText::new(error).small().color(theme::ERROR));
+                        ui.end_row();
+                    }
+                }
+            });
+    }
+
+    fn apply_bar_ui(&mut self, ui: &mut egui::Ui) {
+        let dirty = self.draft != self.settings;
+        if let Some(error) = &self.settings_error {
+            theme::banner(ui, Tone::Error, error, |_| {});
+        }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui.add(theme::primary_button("Apply and save")).clicked() {
+                self.save(&ui.ctx().clone());
+            }
+            if dirty && ui.button("Revert").clicked() {
+                self.draft = self.settings.clone();
+            }
+            if dirty {
+                let text = RichText::new("Unsaved changes").small().color(theme::WARN);
+                ui.add(egui::Label::new(text).truncate());
+                theme::dot(ui, theme::WARN);
+            } else {
+                let text = RichText::new("All changes saved")
+                    .small()
+                    .color(theme::MUTED);
+                ui.add(egui::Label::new(text).truncate());
+            }
+        });
+    }
+
+    fn diagnostics_ui(&mut self, ui: &mut egui::Ui) {
+        theme::disclosure(
+            ui,
+            &mut self.diagnostics_open,
+            "Platform help and local diagnostics",
+            None,
+        );
+        if !self.diagnostics_open {
+            return;
+        }
+        theme::card(false).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(Native::GUIDANCE);
+            ui.add_space(2.);
+            egui::Frame::new()
+                .fill(theme::HEADER)
+                .corner_radius(6)
+                .inner_margin(egui::Margin::symmetric(8, 6))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.monospace(format!(
+                        "OS: {}\nDiscovery: {}\nVisible candidates: {}\nLive thumbnails: {}",
+                        std::env::consts::OS,
+                        if self.discovery_error.is_some() {
+                            "unavailable"
+                        } else {
+                            "available"
+                        },
+                        self.clients.entries.len(),
+                        if self.thumbnails.is_ok() {
+                            "available"
+                        } else {
+                            "unavailable"
+                        },
+                    ));
+                });
+            ui.label(
+                RichText::new("Shown only here; diagnostics are not collected or uploaded.")
+                    .small()
+                    .color(theme::MUTED),
+            );
+        });
+    }
+}
+
+/// The part of a title after the matched prefix (e.g. the character name), or the full title.
+fn display_name<'a>(title: &'a str, prefix: &str) -> &'a str {
+    let (title, prefix) = (title.trim(), prefix.trim());
+    title
+        .get(..prefix.len())
+        .filter(|head| !prefix.is_empty() && head.eq_ignore_ascii_case(prefix))
+        .and_then(|_| title.get(prefix.len()..))
+        .map(|rest| rest.trim_start_matches(|c: char| c.is_whitespace() || ":-–—".contains(c)))
+        .filter(|rest| !rest.is_empty())
+        .unwrap_or(title)
 }
 
 impl eframe::App for Panel {
@@ -338,65 +742,40 @@ impl eframe::App for Panel {
             .map(|(&id, c)| (c.slot, id))
             .collect();
         displayed.sort_unstable_by_key(|(slot, id)| (slot.unwrap_or(usize::MAX), *id));
-        egui::CentralPanel::default().show(ctx, |ui| {
-            egui::ScrollArea::vertical().auto_shrink([false; 2]).show(ui, |ui| {
-                ui.heading("WoW Preview & Switcher");
-                ui.label("Live floating thumbnails. Left-click to focus, Ctrl+click to minimize, right-drag to move, left+right drag to resize.");
-                if let Some(notice) = &self.config_notice { ui.label(notice); }
-                if let Err(error) = &self.thumbnails {
-                    ui.colored_label(ui.visuals().warn_fg_color, error);
-                }
-                ui.horizontal_wrapped(|ui| {
-                    if ui.button(if self.settings.pause_previews { "Show thumbnails" } else { "Hide thumbnails" }).clicked() {
-                        self.settings.pause_previews = !self.settings.pause_previews;
-                        self.draft.pause_previews = self.settings.pause_previews;
-                        self.persist();
-                    }
-                    if self.clients.suppressed > 0 && ui.button("Show hidden candidates").clicked() {
-                        self.clients.unhide();
-                        self.last_scan = None;
-                    }
-                    #[cfg(target_os = "macos")]
-                    if ui.button("Request Screen Recording access").clicked() && let Ok(backend) = &self.backend {
-                        backend.request_capture_permission();
-                        self.last_scan = None;
-                    }
-                });
-                if self.hotkeys.errors.iter().any(Option::is_some) {
-                    ui.colored_label(ui.visuals().warn_fg_color, "Some hotkeys are unavailable. See Settings → Global hotkeys.");
-                }
-                if let Some(status) = &self.action_status { ui.label(status); }
-                ui.separator();
-                if let Some(error) = &self.discovery_error {
-                    ui.colored_label(ui.visuals().error_fg_color, error);
-                } else if displayed.is_empty() {
-                    ui.label("No matching windows. Start a windowed WoW client or check the title filter in Settings.");
-                } else {
-                    for &(_, id) in &displayed {
-                        if !self.clients.entries.contains_key(&id) { continue; }
-                        let (action, hidden) = self.client_ui(ui, id);
-                        if hidden {
-                            self.clients.hide(id);
-                        } else if let Some(action) = action {
-                            self.perform(id, action);
-                        }
-                    }
-                }
-                ui.separator();
-                self.settings_ui(ui);
-                ui.collapsing("Platform help and local diagnostics", |ui| {
-                    ui.label(Native::GUIDANCE);
-                    ui.monospace(format!(
-                        "OS: {}\nDiscovery: {}\nVisible candidates: {}\nLive thumbnails: {}",
-                        std::env::consts::OS,
-                        if self.discovery_error.is_some() { "unavailable" } else { "available" },
-                        self.clients.entries.len(),
-                        if self.thumbnails.is_ok() { "available" } else { "unavailable" },
-                    ));
-                    ui.small("Shown only here; diagnostics are not collected or uploaded.");
-                });
+        let dirty = self.draft != self.settings;
+        egui::TopBottomPanel::top("header")
+            .frame(
+                egui::Frame::new()
+                    .fill(theme::HEADER)
+                    .inner_margin(egui::Margin::symmetric(14, 10)),
+            )
+            .show(ctx, |ui| self.header_ui(ui));
+        // Pending changes keep "Apply and save" pinned; otherwise it sits at the end of Settings.
+        if dirty || self.settings_error.is_some() {
+            egui::TopBottomPanel::bottom("apply")
+                .frame(
+                    egui::Frame::new()
+                        .fill(theme::HEADER)
+                        .inner_margin(egui::Margin::symmetric(14, 8)),
+                )
+                .show(ctx, |ui| self.apply_bar_ui(ui));
+        }
+        egui::CentralPanel::default()
+            .frame(
+                egui::Frame::central_panel(&ctx.style())
+                    .inner_margin(egui::Margin::symmetric(12, 10)),
+            )
+            .show(ctx, |ui| {
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false; 2])
+                    .show(ui, |ui| {
+                        self.banners_ui(ui);
+                        self.clients_ui(ui, &displayed);
+                        ui.add_space(6.);
+                        self.settings_ui(ui);
+                        self.diagnostics_ui(ui);
+                    });
             });
-        });
         self.sync_thumbnails();
         // Hotkeys and thumbnail input wake the UI; otherwise only wake for the next scan.
         let scan_due = self.last_scan.map_or(Duration::ZERO, |scan| {
@@ -413,6 +792,8 @@ impl eframe::App for Panel {
                     opacity: 100,
                     show_label: false,
                     highlight_active: false,
+                    highlight_rgb: self.settings.highlight_color,
+                    highlight_width: 0,
                     locked: true,
                     max_fps: 1,
                 },
