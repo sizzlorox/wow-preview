@@ -26,8 +26,15 @@ pub struct Settings {
     pub version: u32,
     pub title_prefix: String,
     pub hotkeys: [String; SLOTS],
+    /// Unused since the panel has a fixed size; kept so older settings files still load.
     pub panel_size: [f32; 2],
     pub always_on_top: bool,
+    /// Minimizing the panel hides it in the system tray instead of the taskbar.
+    pub minimize_to_tray: bool,
+    /// Start with the panel hidden in the system tray.
+    pub start_in_tray: bool,
+    /// After switching to a client, minimize the other listed clients (EVE-O style).
+    pub minimize_inactive: bool,
     /// Do not show a thumbnail for the client that currently has focus.
     pub hide_active: bool,
     /// Hide all thumbnails while no candidate has focus.
@@ -57,6 +64,9 @@ impl Default for Settings {
             hotkeys: Default::default(),
             panel_size: [460., 620.],
             always_on_top: false,
+            minimize_to_tray: false,
+            start_in_tray: false,
+            minimize_inactive: false,
             hide_active: false,
             hide_when_inactive: false,
             pause_previews: false,
@@ -242,14 +252,6 @@ impl Store {
         AtomicFile::new(path, AllowOverwrite)
             .write(|file| file.write_all(&bytes))
             .map_err(|err| err.to_string())
-    }
-
-    pub fn save_panel_size(&self, size: [f32; 2]) -> Result<(), String> {
-        let path = self.path.as_ref().ok_or("No settings path.")?;
-        // A resize should not overwrite preferences changed by another instance.
-        let mut current = read_settings(path)?;
-        current.panel_size = size;
-        self.save(&current)
     }
 }
 

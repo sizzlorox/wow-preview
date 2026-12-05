@@ -2,6 +2,7 @@ use super::{
     Action, Backend, MAX_THUMBNAIL, MIN_THUMBNAIL, ThumbEvent, ThumbSpec, ThumbStyle, Thumbnails,
     Wake, Window, WindowId,
 };
+use raw_window_handle::RawWindowHandle;
 use std::{
     collections::{HashMap, hash_map::Entry},
     ffi::{CStr, CString, c_char, c_void},
@@ -18,6 +19,7 @@ unsafe extern "C" {
     fn wp_windows(context: *mut c_void, callback: Callback) -> bool;
     fn wp_focus(window: u32, pid: u32) -> i32;
     fn wp_capture_permission(request: bool) -> bool;
+    fn wp_set_dock_icon(visible: bool);
 }
 
 pub struct Native;
@@ -72,6 +74,11 @@ impl Backend for Native {
                 _ => Err("macOS could not uniquely identify or raise this window. Select it from the Dock or Mission Control.".into()),
             }
         }
+    }
+
+    fn set_panel_in_tray(&self, _panel: RawWindowHandle, in_tray: bool) -> Result<(), String> {
+        unsafe { wp_set_dock_icon(!in_tray) };
+        Ok(())
     }
 
     fn request_capture_permission(&self) {

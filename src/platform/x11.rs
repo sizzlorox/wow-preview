@@ -1,10 +1,11 @@
 use super::{Action, Backend, Window, WindowId};
+use raw_window_handle::RawWindowHandle;
 use x11rb::{
     NONE,
     connection::Connection,
     protocol::xproto::{
         Atom, AtomEnum, ClientMessageEvent, ConnectionExt as _, EventMask, GetPropertyReply,
-        MapState, WindowClass,
+        MapState, UNMAP_NOTIFY_EVENT, UnmapNotifyEvent, WindowClass,
     },
     rust_connection::RustConnection,
 };
@@ -178,6 +179,40 @@ impl Backend for Native {
                 self.root(),
                 EventMask::SUBSTRUCTURE_NOTIFY | EventMask::SUBSTRUCTURE_REDIRECT,
                 ClientMessageEvent::new(32, window, message, data),
+            )
+            .map_err(|e| e.to_string())?
+            .check()
+            .map_err(|e| e.to_string())
+    }
+
+    fn can_hide_panel(panel: RawWindowHandle) -> bool {
+        matches!(panel, RawWindowHandle::Xlib(_) | RawWindowHandle::Xcb(_))
+    }
+
+    fn set_panel_in_tray(&self, panel: RawWindowHandle, in_tray: bool) -> Result<(), String> {
+        let window = match panel {
+            RawWindowHandle::Xlib(handle) => handle.window as u32,
+            RawWindowHandle::Xcb(handle) => handle.window.get(),
+            _ => return Err("Hiding the panel in the tray needs an X11 window.".into()),
+        };
+        if !in_tray {
+            return Ok(());
+        }
+        // Unmapping alone leaves a minimized (already unmapped) window in the taskbar.
+        // ICCCM 4.1.4 withdraws it with a synthetic UnmapNotify to the root window.
+        let root = self.root();
+        self.conn
+            .send_event(
+                false,
+                root,
+                EventMask::SUBSTRUCTURE_NOTIFY | EventMask::SUBSTRUCTURE_REDIRECT,
+                UnmapNotifyEvent {
+                    response_type: UNMAP_NOTIFY_EVENT,
+                    sequence: 0,
+                    event: root,
+                    window,
+                    from_configure: false,
+                },
             )
             .map_err(|e| e.to_string())?
             .check()

@@ -121,6 +121,16 @@ bool wp_capture_permission(bool request) {
     return request ? CGRequestScreenCaptureAccess() : CGPreflightScreenCaptureAccess();
 }
 
+// The panel leaves the Dock while it is hidden in the menu bar, and returns in front.
+// Called from the UI (main) thread.
+void wp_set_dock_icon(bool visible) {
+    if (!NSThread.isMainThread) return;
+    NSApplication *app = NSApplication.sharedApplication;
+    [app setActivationPolicy:visible ? NSApplicationActivationPolicyRegular
+                                     : NSApplicationActivationPolicyAccessory];
+    if (visible) [app activate];
+}
+
 // MARK: Live thumbnails
 //
 // Every function below runs AppKit work on the main thread. Rust coordinates are physical pixels

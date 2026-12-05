@@ -6,8 +6,10 @@ use crate::{
         Action, Backend, MAX_THUMBNAIL, MIN_THUMBNAIL, Native, NativeThumbnails, ThumbEvent,
         ThumbStyle, Thumbnails, WindowId,
     },
+    tray::{self, MenuState, Tray},
 };
-use eframe::egui::{self, Color32, RichText};
+use eframe::egui::{self, Color32, RichText, ViewportCommand};
+use raw_window_handle::HasWindowHandle;
 use std::{
     sync::Arc,
     time::{Duration, Instant},
@@ -21,12 +23,16 @@ pub struct Panel {
     thumbnails: Result<NativeThumbnails, String>,
     clients: Clients,
     hotkeys: Hotkeys,
+    tray: Result<Tray, String>,
+    /// The panel is hidden and only reachable from the tray icon.
+    in_tray: bool,
+    was_minimized: bool,
+    start_in_tray: bool,
     last_scan: Option<Instant>,
     discovery_error: Option<String>,
     config_notice: Option<String>,
     settings_error: Option<String>,
     action_status: Option<String>,
-    observed_size: Option<[f32; 2]>,
     settings_open: bool,
     diagnostics_open: bool,
     tab: Tab,
@@ -39,6 +45,8 @@ enum Tab {
     Hotkeys,
 }
 
+/// The panel has a fixed size; its content scrolls vertically and wraps to this width.
+pub const PANEL_SIZE: [f32; 2] = [460., 640.];
 const SCAN_INTERVAL: Duration = Duration::from_millis(500);
 /// egui wakes up to one predicted frame early, so work this close to its deadline is treated as due.
 const WAKE_SLACK: Duration = Duration::from_millis(25);
@@ -68,20 +76,34 @@ impl Panel {
         } else {
             Err("Desktop window management is unavailable in this session.".into())
         };
+        let tray = if backend.is_ok() {
+            Tray::open(
+                ctx,
+                MenuState {
+                    panel_hidden: false,
+                    thumbnails_paused: settings.pause_previews,
+                },
+            )
+        } else {
+            Err("Desktop window management is unavailable in this session.".into())
+        };
         Self {
             store,
+            start_in_tray: settings.start_in_tray,
             draft: settings.clone(),
             settings,
             backend,
             thumbnails,
             clients: Clients::default(),
             hotkeys,
+            tray,
+            in_tray: false,
+            was_minimized: false,
             last_scan: None,
             discovery_error: None,
             config_notice,
             settings_error: None,
             action_status: None,
-            observed_size: None,
             settings_open: false,
             diagnostics_open: false,
             tab: Tab::Thumbnails,
@@ -119,10 +141,37 @@ impl Panel {
             }) {
                 return Err("The candidate changed or is no longer available.".into());
             }
-            backend.act(id, action)
+            backend.act(id, action)?;
+            if matches!(action, Action::Focus)
+                && self.settings.minimize_inactive
+                && Native::CAN_MINIMIZE
+            {
+                self.minimize_others(backend, id)?;
+            }
+            Ok(())
         })();
         self.action_status = result.err();
         self.last_scan = None;
+    }
+
+    /// Minimizes every listed client except `keep`, revalidating each against fresh OS metadata.
+    fn minimize_others(&self, backend: &Native, keep: WindowId) -> Result<(), String> {
+        let mut failed = 0;
+        for window in backend.windows()? {
+            if window.id != keep
+                && !window.minimized
+                && self.clients.entries.contains_key(&window.id)
+                && matches_title(&window.title, &self.settings.title_prefix)
+                && backend.act(window.id, Action::Minimize).is_err()
+            {
+                failed += 1;
+            }
+        }
+        match failed {
+            0 => Ok(()),
+            1 => Err("Could not minimize 1 inactive client.".into()),
+            n => Err(format!("Could not minimize {n} inactive clients.")),
+        }
     }
 
     /// Saves settings changed by thumbnail interaction without touching unsaved edits in the form.
@@ -227,7 +276,6 @@ impl Panel {
 
     fn save(&mut self, ctx: &egui::Context) {
         self.draft.title_prefix = self.draft.title_prefix.trim().to_owned();
-        self.draft.panel_size = self.observed_size.unwrap_or(self.settings.panel_size);
         self.draft.layout = self.settings.layout.clone();
         if let Err(error) = self.store.save(&self.draft) {
             self.settings_error = Some(error);
@@ -250,6 +298,97 @@ impl Panel {
         self.settings.pause_previews = !self.settings.pause_previews;
         self.draft.pause_previews = self.settings.pause_previews;
         self.persist();
+    }
+
+    /// Whether the panel can be hidden in the tray right now.
+    fn tray_ready(&self, frame: &eframe::Frame) -> bool {
+        self.backend.is_ok()
+            && self.tray.as_ref().is_ok_and(Tray::available)
+            && frame
+                .window_handle()
+                .is_ok_and(|handle| Native::can_hide_panel(handle.as_raw()))
+    }
+
+    fn set_in_tray(&mut self, ctx: &egui::Context, frame: &eframe::Frame, in_tray: bool) {
+        if !in_tray && !self.in_tray {
+            ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd(ViewportCommand::Focus);
+            return;
+        }
+        if in_tray == self.in_tray {
+            return;
+        }
+        if in_tray && !self.tray_ready(frame) {
+            self.action_status =
+                Some("The system tray is unavailable, so the panel stays open.".into());
+            return;
+        }
+        let result = self
+            .backend
+            .as_ref()
+            .map_err(Clone::clone)
+            .and_then(|backend| {
+                let handle = frame.window_handle().map_err(|e| e.to_string())?;
+                backend.set_panel_in_tray(handle.as_raw(), in_tray)
+            });
+        // Bringing the panel back must not fail, even if its taskbar button cannot be restored.
+        if in_tray && result.is_err() {
+            self.action_status = result.err();
+            return;
+        }
+        self.action_status = result.err();
+        self.in_tray = in_tray;
+        if !in_tray {
+            ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+            ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd(ViewportCommand::Focus);
+        } else if Native::TRAY_KEEPS_PANEL_MINIMIZED {
+            ctx.send_viewport_cmd(ViewportCommand::Minimized(true));
+        } else {
+            ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+        }
+    }
+
+    fn tray_events(&mut self, ctx: &egui::Context, frame: &eframe::Frame, minimized: bool) {
+        let commands = self.tray.as_ref().map(Tray::commands).unwrap_or_default();
+        for command in commands {
+            match command {
+                tray::Command::ShowPanel => self.set_in_tray(ctx, frame, false),
+                tray::Command::TogglePanel => self.set_in_tray(ctx, frame, !self.in_tray),
+                tray::Command::ToggleThumbnails => self.toggle_thumbnails(),
+                tray::Command::Quit => ctx.send_viewport_cmd(ViewportCommand::Close),
+            }
+        }
+        // Commands from the first frame run after eframe shows the window, so this is not undone.
+        if std::mem::take(&mut self.start_in_tray) {
+            if self.tray_ready(frame) {
+                self.set_in_tray(ctx, frame, true);
+            } else {
+                ctx.send_viewport_cmd(ViewportCommand::Minimized(true));
+            }
+        } else if minimized
+            && !self.was_minimized
+            && !self.in_tray
+            && self.settings.minimize_to_tray
+            && self.tray_ready(frame)
+        {
+            self.set_in_tray(ctx, frame, true);
+        } else if self.in_tray
+            && (!self.tray.as_ref().is_ok_and(Tray::available)
+                || (Native::TRAY_KEEPS_PANEL_MINIMIZED && self.was_minimized && !minimized))
+        {
+            // Never leave the panel hidden without a tray icon, and follow a restore from
+            // elsewhere such as Alt+Tab.
+            self.set_in_tray(ctx, frame, false);
+        }
+        self.was_minimized = minimized;
+        let state = MenuState {
+            panel_hidden: self.in_tray,
+            thumbnails_paused: self.settings.pause_previews,
+        };
+        if let Ok(tray) = &mut self.tray {
+            tray.set_state(state);
+        }
     }
 
     fn open_settings(&mut self, tab: Tab) {
@@ -286,7 +425,7 @@ impl Panel {
             }
             ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
                 ui.spacing_mut().item_spacing.y = 2.;
-                let title = RichText::new("WoW Preview & Switcher")
+                let title = RichText::new("WoW Preview")
                     .heading()
                     .strong()
                     .color(Color32::WHITE);
@@ -515,16 +654,16 @@ impl Panel {
             .spacing([12., 6.])
             .show(ui, |ui| {
                 let [w, h] = &mut self.draft.thumbnail_size;
-                ui.label("Width");
+                ui.add(egui::Label::new("Width").extend());
                 ui.add(egui::Slider::new(w, THUMBNAIL_WIDTH).suffix(" px"));
                 ui.end_row();
-                ui.label("Height");
+                ui.add(egui::Label::new("Height").extend());
                 ui.add(egui::Slider::new(h, THUMBNAIL_HEIGHT).suffix(" px"));
                 ui.end_row();
                 ui.label("");
                 hint(ui, "or drag with left+right mouse on a thumbnail");
                 ui.end_row();
-                ui.label("Opacity");
+                ui.add(egui::Label::new("Opacity").extend());
                 ui.add(egui::Slider::new(&mut self.draft.thumbnail_opacity, 20..=100).suffix(" %"));
                 ui.end_row();
                 ui.label("");
@@ -533,7 +672,7 @@ impl Panel {
                     "Changes preview live; Linux X11 needs a compositor for opacity",
                 );
                 ui.end_row();
-                ui.label("Max refresh")
+                ui.add(egui::Label::new("Max refresh").extend())
                     .on_hover_text("Applies to Linux and macOS thumbnails");
                 ui.add(egui::Slider::new(&mut self.draft.preview_fps, 1..=60).suffix(" fps"));
                 ui.end_row();
@@ -600,6 +739,40 @@ impl Panel {
         );
         ui.checkbox(&mut self.draft.lock_positions, "Lock thumbnail positions");
         ui.checkbox(&mut self.draft.always_on_top, "Keep this panel on top");
+        ui.add_enabled_ui(Native::CAN_MINIMIZE, |ui| {
+            ui.checkbox(
+                &mut self.draft.minimize_inactive,
+                "Minimize inactive clients when switching",
+            );
+        });
+        let note = if Native::CAN_MINIMIZE {
+            "Applies to thumbnail clicks, hotkeys, and Focus. Minimized clients show no live thumbnail."
+        } else {
+            "Minimizing clients is not supported on this platform."
+        };
+        ui.label(RichText::new(note).small().color(theme::MUTED));
+        ui.add_space(4.);
+        let tray_error = match &self.tray {
+            Err(_) if cfg!(target_os = "linux") => Some(
+                "No system tray host was found. KDE, XFCE, and most panels include one; on GNOME, install the AppIndicator extension. Details are under Platform help.",
+            ),
+            Err(_) => Some("The tray icon could not be created. Details are under Platform help."),
+            Ok(tray) if !tray.available() => Some("The system tray has gone away."),
+            Ok(_) => None,
+        };
+        ui.add_enabled_ui(tray_error.is_none(), |ui| {
+            ui.checkbox(
+                &mut self.draft.minimize_to_tray,
+                "Minimize this panel to the system tray",
+            );
+            ui.checkbox(
+                &mut self.draft.start_in_tray,
+                "Start with this panel in the system tray",
+            );
+        });
+        let note =
+            tray_error.unwrap_or("Click the tray icon or use its menu to show the panel again.");
+        ui.label(RichText::new(note).small().color(theme::MUTED));
     }
 
     fn hotkey_settings_ui(&mut self, ui: &mut egui::Ui) {
@@ -611,32 +784,26 @@ impl Panel {
             .color(theme::MUTED),
         );
         ui.add_space(4.);
-        egui::Grid::new("hotkey_settings")
-            .num_columns(2)
-            .spacing([10., 6.])
-            .show(ui, |ui| {
-                for (i, key) in self.draft.hotkeys.iter_mut().enumerate() {
-                    let error = &self.hotkeys.errors[i];
-                    let fill = if error.is_some() {
-                        theme::ERROR.gamma_multiply(0.2)
-                    } else {
-                        theme::CARD_BORDER
-                    };
-                    theme::pill(ui, format!("{}", i + 1), fill, theme::TEXT);
-                    ui.add(
-                        egui::TextEdit::singleline(key)
-                            .char_limit(80)
-                            .hint_text("Not set")
-                            .desired_width(ui.available_width().min(220.)),
-                    );
-                    ui.end_row();
-                    if let Some(error) = error {
-                        ui.label("");
-                        ui.label(RichText::new(error).small().color(theme::ERROR));
-                        ui.end_row();
-                    }
-                }
+        for (i, key) in self.draft.hotkeys.iter_mut().enumerate() {
+            let error = &self.hotkeys.errors[i];
+            let fill = if error.is_some() {
+                theme::ERROR.gamma_multiply(0.2)
+            } else {
+                theme::CARD_BORDER
+            };
+            ui.horizontal(|ui| {
+                theme::pill(ui, format!("{}", i + 1), fill, theme::TEXT);
+                ui.add(
+                    egui::TextEdit::singleline(key)
+                        .char_limit(80)
+                        .hint_text("Not set")
+                        .desired_width(ui.available_width().min(220.)),
+                );
             });
+            if let Some(error) = error {
+                ui.add(egui::Label::new(RichText::new(error).small().color(theme::ERROR)).wrap());
+            }
+        }
     }
 
     fn apply_bar_ui(&mut self, ui: &mut egui::Ui) {
@@ -685,7 +852,7 @@ impl Panel {
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.monospace(format!(
-                        "OS: {}\nDiscovery: {}\nVisible candidates: {}\nLive thumbnails: {}",
+                        "OS: {}\nDiscovery: {}\nVisible candidates: {}\nLive thumbnails: {}\nSystem tray: {}",
                         std::env::consts::OS,
                         if self.discovery_error.is_some() {
                             "unavailable"
@@ -697,6 +864,11 @@ impl Panel {
                             "available"
                         } else {
                             "unavailable"
+                        },
+                        match &self.tray {
+                            Ok(tray) if tray.available() => "available".to_owned(),
+                            Ok(_) => "gone away".to_owned(),
+                            Err(error) => format!("unavailable ({error})"),
                         },
                     ));
                 });
@@ -722,7 +894,7 @@ fn display_name<'a>(title: &'a str, prefix: &str) -> &'a str {
 }
 
 impl eframe::App for Panel {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         let now = Instant::now();
         if self
             .last_scan
@@ -742,22 +914,8 @@ impl eframe::App for Panel {
             }
         }
         self.thumbnail_events();
-        let (minimized, viewport_size) = ctx.input(|i| {
-            let viewport = i.viewport();
-            (
-                viewport.minimized.unwrap_or(false),
-                viewport.inner_rect.map(|r| r.size()),
-            )
-        });
-        if !minimized
-            && let Some(size) = viewport_size
-            && size.is_finite()
-        {
-            self.observed_size = Some([
-                size.x.clamp(360., 3840.).round(),
-                size.y.clamp(240., 2160.).round(),
-            ]);
-        }
+        let minimized = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
+        self.tray_events(ctx, frame, minimized);
         let mut displayed: Vec<_> = self
             .clients
             .entries
@@ -789,6 +947,8 @@ impl eframe::App for Panel {
                     .inner_margin(egui::Margin::symmetric(12, 10)),
             )
             .show(ctx, |ui| {
+                // The panel cannot be resized, so all text wraps to its width instead of widening it.
+                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
                 egui::ScrollArea::vertical()
                     .auto_shrink([false; 2])
                     .show(ui, |ui| {
@@ -821,12 +981,6 @@ impl eframe::App for Panel {
                     max_fps: 1,
                 },
             );
-        }
-        if let Some(size) = self.observed_size
-            && size != self.settings.panel_size
-            && let Err(error) = self.store.save_panel_size(size)
-        {
-            eprintln!("Could not save panel size: {error}");
         }
     }
 }

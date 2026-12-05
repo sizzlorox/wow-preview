@@ -57,7 +57,7 @@ EOF
     cargo build --locked --release
     desktop="[Desktop Entry]
 Type=Application
-Name=WoW Preview & Switcher
+Name=WoW Preview
 Comment=Live thumbnails and switching for windowed World of Warcraft clients
 Exec=$name
 Icon=preferences-desktop-display
