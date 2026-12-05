@@ -77,14 +77,15 @@ pub struct ThumbStyle {
     pub opacity: u8,
     pub show_label: bool,
     pub highlight_active: bool,
+    pub highlight_rgb: [u8; 3],
+    /// Border width in physical pixels, 0–10; 0 disables the border.
+    pub highlight_width: u8,
     /// When locked, right-drag moving and resizing are ignored.
     pub locked: bool,
     /// Redraw cap for backends that copy frames themselves.
     pub max_fps: u8,
 }
 
-pub const HIGHLIGHT_RGB: [u8; 3] = [173, 255, 47];
-pub const HIGHLIGHT_WIDTH: u32 = 3;
 pub const MIN_THUMBNAIL: [u32; 2] = [96, 54];
 pub const MAX_THUMBNAIL: [u32; 2] = [960, 540];
 

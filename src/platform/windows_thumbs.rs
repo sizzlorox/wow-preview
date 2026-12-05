@@ -1,6 +1,6 @@
 use crate::platform::{
-    HIGHLIGHT_RGB, HIGHLIGHT_WIDTH, MAX_THUMBNAIL, MIN_THUMBNAIL, Rect, ThumbEvent, ThumbSpec,
-    ThumbStyle, Thumbnails, Wake, WindowId,
+    MAX_THUMBNAIL, MIN_THUMBNAIL, Rect, ThumbEvent, ThumbSpec, ThumbStyle, Thumbnails, Wake,
+    WindowId,
 };
 use std::{
     cell::{Cell, RefCell},
@@ -39,15 +39,15 @@ use windows_sys::{
             Input::KeyboardAndMouse::{GetCapture, ReleaseCapture, SetCapture},
             WindowsAndMessaging::{
                 CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow,
-                GWL_EXSTYLE, GWLP_USERDATA, GetClientRect, GetCursorPos, GetWindowLongPtrW,
-                GetWindowRect, HTTRANSPARENT, HWND_TOPMOST, IDC_ARROW, LWA_ALPHA, LWA_COLORKEY,
-                LoadCursorW, MA_NOACTIVATE, RegisterClassExW, SW_HIDE, SW_SHOWNOACTIVATE,
-                SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
-                SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos, SetWindowTextW,
-                ShowWindow, WM_CAPTURECHANGED, WM_ERASEBKGND, WM_LBUTTONDOWN, WM_MOUSEACTIVATE,
-                WM_MOUSEMOVE, WM_NCHITTEST, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP,
-                WM_WINDOWPOSCHANGED, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-                WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+                GWLP_USERDATA, GetClientRect, GetCursorPos, GetWindowLongPtrW, GetWindowRect,
+                HTTRANSPARENT, HWND_TOPMOST, IDC_ARROW, LWA_ALPHA, LWA_COLORKEY, LoadCursorW,
+                MA_NOACTIVATE, RegisterClassExW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE,
+                SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SetLayeredWindowAttributes,
+                SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, WM_CAPTURECHANGED,
+                WM_ERASEBKGND, WM_LBUTTONDOWN, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCHITTEST,
+                WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_WINDOWPOSCHANGED, WNDCLASSEXW,
+                WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+                WS_EX_TRANSPARENT, WS_POPUP,
             },
         },
     },
@@ -88,7 +88,8 @@ struct Shared {
     wake: Wake,
     overlay: Cell<HWND>,
     thumbnail: Cell<isize>,
-    highlight: Cell<bool>,
+    /// Border color and width while the active-client highlight is shown.
+    highlight: Cell<Option<(COLORREF, i32)>>,
     locked: Cell<bool>,
     drag: Cell<Option<Drag>>,
     /// Set when a drag ends so `sync` re-applies the spec rectangle.
@@ -117,8 +118,7 @@ fn update_thumbnail(hwnd: HWND, shared: &Shared) {
     }
     let mut rect = RECT::default();
     unsafe { GetClientRect(hwnd, &mut rect) };
-    if shared.highlight.get() {
-        let inset = int(HIGHLIGHT_WIDTH);
+    if let Some((_, inset)) = shared.highlight.get() {
         rect.left += inset;
         rect.top += inset;
         rect.right = (rect.right - inset).max(rect.left);
@@ -279,8 +279,9 @@ unsafe extern "system" fn thumb_proc(
         (WM_ERASEBKGND, _) => return 1,
         (WM_PAINT, _) => {
             // DWM composes the live image over this; only the highlight border stays visible.
-            let highlight = shared.is_some_and(|shared| shared.highlight.get());
-            let color = if highlight { rgb(HIGHLIGHT_RGB) } else { 0 };
+            let color = shared
+                .and_then(|shared| shared.highlight.get())
+                .map_or(0, |(color, _)| color);
             paint(hwnd, |paint, rect| fill(paint, &rect, color));
             return 0;
         }
@@ -355,7 +356,8 @@ unsafe extern "system" fn overlay_proc(
                         w!("Segoe UI"),
                     )
                 };
-                let margin = scale(4) + int(HIGHLIGHT_WIDTH);
+                let border = shared.highlight.get().map_or(0, |(_, width)| width);
+                let margin = scale(4) + border;
                 let format = DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS;
                 let len = label.len() as i32 - 1;
                 unsafe {
@@ -414,7 +416,7 @@ impl Thumb {
             wake: owner.wake.clone(),
             overlay: Cell::new(null_mut()),
             thumbnail: Cell::new(0),
-            highlight: Cell::new(false),
+            highlight: Cell::new(None),
             locked: Cell::new(style.locked),
             drag: Cell::new(None),
             dropped: Cell::new(false),
@@ -422,7 +424,7 @@ impl Thumb {
         });
         unsafe {
             let hwnd = CreateWindowExW(
-                WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
                 THUMB_CLASS,
                 null(),
                 WS_POPUP,
@@ -472,6 +474,8 @@ impl Thumb {
                 style: None,
                 retry: Instant::now(),
             };
+            // Layered windows stay invisible until their attributes are set.
+            thumb.set_opacity(style.opacity);
             thumb.register();
             SetWindowPos(
                 hwnd,
@@ -510,11 +514,15 @@ impl Thumb {
             self.set_opacity(style.opacity);
         }
         shared.locked.set(style.locked);
-        let highlight = style.highlight_active && spec.active;
+        let highlight = (style.highlight_active && spec.active && style.highlight_width > 0)
+            .then(|| (rgb(style.highlight_rgb), i32::from(style.highlight_width)));
         if highlight != shared.highlight.get() {
             shared.highlight.set(highlight);
             update_thumbnail(self.hwnd, shared);
-            unsafe { InvalidateRect(self.hwnd, null(), 0) };
+            unsafe {
+                InvalidateRect(self.hwnd, null(), 0);
+                InvalidateRect(overlay, null(), 0);
+            }
         }
         let dropped = shared.dropped.take();
         if (dropped || spec.rect != self.rect) && shared.drag.get().is_none() {
@@ -562,19 +570,10 @@ impl Thumb {
         } else {
             (u32::from(100 + opacity) * 255 / 200) as u8
         };
+        // The window stays layered so the DWM thumbnail, a child of its visual, fades with it and
+        // toggling the style never interrupts the registered thumbnail.
         unsafe {
-            let style = GetWindowLongPtrW(self.hwnd, GWL_EXSTYLE) as u32;
-            if alpha == 255 {
-                if style & WS_EX_LAYERED != 0 {
-                    SetWindowLongPtrW(self.hwnd, GWL_EXSTYLE, (style & !WS_EX_LAYERED) as isize);
-                    InvalidateRect(self.hwnd, null(), 0);
-                }
-            } else {
-                if style & WS_EX_LAYERED == 0 {
-                    SetWindowLongPtrW(self.hwnd, GWL_EXSTYLE, (style | WS_EX_LAYERED) as isize);
-                }
-                SetLayeredWindowAttributes(self.hwnd, 0, alpha, LWA_ALPHA);
-            }
+            SetLayeredWindowAttributes(self.hwnd, 0, alpha, LWA_ALPHA);
             SetLayeredWindowAttributes(
                 self.shared.overlay.get(),
                 COLOR_KEY,
