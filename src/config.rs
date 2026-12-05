@@ -1,0 +1,259 @@
+use atomicwrites::{AllowOverwrite, AtomicFile, DisallowOverwrite};
+use directories::ProjectDirs;
+use global_hotkey::hotkey::{HotKey, Modifiers};
+use serde::{Deserialize, Serialize};
+use std::{
+    fs::File,
+    io::{Read, Write},
+    path::{Path, PathBuf},
+};
+
+const VERSION: u32 = 1;
+const MAX_BYTES: u64 = 64 * 1024;
+pub const SLOTS: usize = 9;
+pub const DEFAULT_TITLE: &str = "World of Warcraft";
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Settings {
+    pub version: u32,
+    pub title_prefix: String,
+    pub hotkeys: [String; SLOTS],
+    pub preview_interval_ms: u64,
+    pub thumbnail_width: u16,
+    pub panel_size: [f32; 2],
+    pub compact: bool,
+    pub always_on_top: bool,
+    pub hide_active: bool,
+    pub hide_panel_when_inactive: bool,
+    pub pause_previews: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            version: VERSION,
+            title_prefix: DEFAULT_TITLE.into(),
+            hotkeys: Default::default(),
+            preview_interval_ms: 750,
+            thumbnail_width: 240,
+            panel_size: [550., 440.],
+            compact: true,
+            always_on_top: false,
+            hide_active: false,
+            hide_panel_when_inactive: false,
+            pause_previews: false,
+        }
+    }
+}
+
+pub fn parse_binding(value: &str) -> Result<Option<HotKey>, String> {
+    if value.trim().is_empty() {
+        return Ok(None);
+    }
+    let key = value
+        .trim()
+        .parse::<HotKey>()
+        .map_err(|err| err.to_string())?;
+    if !key
+        .mods
+        .intersects(Modifiers::CONTROL | Modifiers::ALT | Modifiers::META)
+    {
+        return Err("Use Ctrl, Alt, or Super/Cmd in every binding.".into());
+    }
+    Ok(Some(HotKey::new_with_repeat(
+        Some(key.mods),
+        key.key,
+        false,
+    )))
+}
+
+impl Settings {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.version != VERSION {
+            return Err(format!("Unsupported settings version {}.", self.version));
+        }
+        let prefix = self.title_prefix.trim();
+        if !(3..=128).contains(&prefix.chars().count()) || prefix.chars().any(char::is_control) {
+            return Err("Window title prefix must be 3–128 printable characters.".into());
+        }
+        if !(250..=10_000).contains(&self.preview_interval_ms)
+            || !(120..=480).contains(&self.thumbnail_width)
+            || !(360.0..=3840.).contains(&self.panel_size[0])
+            || !(240.0..=2160.).contains(&self.panel_size[1])
+        {
+            return Err("Preview interval, thumbnail width, or panel size is out of range.".into());
+        }
+        let mut keys = std::collections::HashSet::new();
+        for (i, binding) in self.hotkeys.iter().enumerate() {
+            if binding.len() > 80 {
+                return Err(format!("Slot {} binding is too long.", i + 1));
+            }
+            if let Some(key) =
+                parse_binding(binding).map_err(|err| format!("Slot {}: {err}", i + 1))?
+                && !keys.insert(key.id())
+            {
+                return Err(format!("Slot {} duplicates another binding.", i + 1));
+            }
+        }
+        Ok(())
+    }
+}
+
+pub struct Store {
+    path: Option<PathBuf>,
+    writable: bool,
+}
+
+impl Store {
+    pub fn open() -> (Self, Settings, Option<String>) {
+        let path = ProjectDirs::from("", "", "wow-preview")
+            .map(|dirs| dirs.config_dir().join("settings.json"));
+        let Some(path) = path else {
+            return (
+                Self {
+                    path,
+                    writable: false,
+                },
+                Settings::default(),
+                Some("No local configuration directory was found.".into()),
+            );
+        };
+        Self::load(path)
+    }
+
+    fn load(path: PathBuf) -> (Self, Settings, Option<String>) {
+        let result = read_settings(&path);
+        let (settings, writable, notice) = match result {
+            Ok(settings) => (settings, true, None),
+            Err(error) => {
+                let backup = path.with_file_name("settings.json.bak");
+                let protected = AtomicFile::new(&backup, DisallowOverwrite)
+                    .write(|file| std::io::copy(&mut File::open(&path)?, file).map(|_| ()))
+                    .is_ok();
+                let status = if protected {
+                    "The original was preserved as settings.json.bak."
+                } else {
+                    "Could not back up the original. Saving is disabled; move the original aside and restart."
+                };
+                (
+                    Settings::default(),
+                    protected,
+                    Some(format!("{error} {status}")),
+                )
+            }
+        };
+        (
+            Self {
+                path: Some(path),
+                writable,
+            },
+            settings,
+            notice,
+        )
+    }
+
+    pub fn save(&self, settings: &Settings) -> Result<(), String> {
+        if !self.writable {
+            return Err("Saving is disabled for this session.".into());
+        }
+        settings.validate()?;
+        let path = self.path.as_ref().ok_or("No settings path.")?;
+        std::fs::create_dir_all(path.parent().ok_or("Invalid settings path.")?)
+            .map_err(|err| err.to_string())?;
+        let bytes = serde_json::to_vec_pretty(settings).map_err(|err| err.to_string())?;
+        AtomicFile::new(path, AllowOverwrite)
+            .write(|file| file.write_all(&bytes))
+            .map_err(|err| err.to_string())
+    }
+
+    pub fn save_panel_size(&self, size: [f32; 2]) -> Result<(), String> {
+        let path = self.path.as_ref().ok_or("No settings path.")?;
+        // A resize should not overwrite preferences changed by another instance.
+        let mut current = read_settings(path)?;
+        current.panel_size = size;
+        self.save(&current)
+    }
+}
+
+fn read_settings(path: &Path) -> Result<Settings, String> {
+    let file = match File::open(path) {
+        Ok(file) => file,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Settings::default()),
+        Err(err) => return Err(format!("Settings could not be opened: {err}.")),
+    };
+    let mut bytes = Vec::new();
+    file.take(MAX_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|err| err.to_string())?;
+    if bytes.len() as u64 > MAX_BYTES {
+        return Err("Settings file is larger than 64 KiB.".into());
+    }
+    let settings = decode(&bytes)?;
+    settings.validate()?;
+    Ok(settings)
+}
+
+fn decode(bytes: &[u8]) -> Result<Settings, String> {
+    let value: serde_json::Value =
+        serde_json::from_slice(bytes).map_err(|err| format!("Invalid settings JSON: {err}."))?;
+    match value.get("version").and_then(serde_json::Value::as_u64) {
+        Some(1) => {}
+        Some(version) => return Err(format!("Unsupported settings version {version}.")),
+        None => return Err("Settings version is missing or invalid.".into()),
+    }
+    serde_json::from_slice(bytes).map_err(|err| format!("Invalid settings: {err}."))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn current_format_round_trips() {
+        let settings = Settings::default();
+        let bytes = serde_json::to_vec(&settings).unwrap();
+        let decoded = decode(&bytes).unwrap();
+        assert!(decoded.validate().is_ok());
+        assert_eq!(decoded.title_prefix, DEFAULT_TITLE);
+        assert!(decode(br#"{"version":123}"#).is_err());
+        assert!(decode(br#"{"version":1,"misspelled":true}"#).is_err());
+        assert!(decode(b"{}").is_err());
+    }
+
+    #[test]
+    fn validates_bindings_and_limits() {
+        let mut settings = Settings::default();
+        settings.hotkeys[0] = "Shift+1".into();
+        assert!(settings.validate().is_err());
+        settings.hotkeys[0] = "Ctrl+Alt+1".into();
+        assert!(settings.validate().is_ok());
+        settings.hotkeys[1] = "Alt+Control+1".into();
+        assert!(settings.validate().is_err());
+        settings.hotkeys[1].clear();
+        settings.preview_interval_ms = 0;
+        assert!(settings.validate().is_err());
+    }
+
+    #[test]
+    fn future_format_is_backed_up_before_replacement() {
+        let dir =
+            std::env::temp_dir().join(format!("wow-preview-config-test-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("settings.json");
+        let original = br#"{"version":99,"future":true}"#;
+        std::fs::write(&path, original).unwrap();
+        let (store, settings, notice) = Store::load(path.clone());
+        assert!(notice.unwrap().contains("preserved"));
+        store.save(&settings).unwrap();
+        assert_eq!(
+            std::fs::read(dir.join("settings.json.bak")).unwrap(),
+            original
+        );
+        std::fs::write(&path, original).unwrap();
+        let (store, settings, _) = Store::load(path.clone());
+        assert!(store.save(&settings).is_err());
+        assert_eq!(std::fs::read(path).unwrap(), original);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}

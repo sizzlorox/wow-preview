@@ -1,0 +1,12 @@
+{
+  "project": "wow-preview",
+  "bin": "wololo",
+  "verify": {
+    "steps": [
+      { "name": "format", "run": "cargo fmt --all -- --check", "fast": true },
+      { "name": "lint", "run": "cargo clippy --locked --all-targets -- -D warnings", "fast": true },
+      { "name": "test", "run": "cargo test --locked --all-targets" },
+      { "name": "build", "run": "cargo build --locked" }
+    ]
+  }
+}
