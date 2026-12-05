@@ -1,4 +1,5 @@
 use super::{Action, Backend, Window, WindowId};
+
 use std::{mem::size_of, ptr::null_mut};
 use windows_sys::Win32::{
     Foundation::{HWND, LPARAM},
@@ -9,6 +10,10 @@ use windows_sys::Win32::{
         SetForegroundWindow, ShowWindowAsync,
     },
 };
+
+#[path = "windows_thumbs.rs"]
+mod thumbs;
+pub use thumbs::NativeThumbnails;
 
 pub struct Native;
 
@@ -96,20 +101,5 @@ impl Backend for Native {
             }
         }
         Ok(())
-    }
-}
-
-/// Placeholder until the native live thumbnail backend lands.
-pub struct NativeThumbnails;
-
-impl super::Thumbnails for NativeThumbnails {
-    fn open(_wake: super::Wake) -> Result<Self, String> {
-        Err("Live thumbnails are not implemented on this platform yet.".into())
-    }
-
-    fn sync(&mut self, _specs: &[super::ThumbSpec], _style: super::ThumbStyle) {}
-
-    fn events(&mut self) -> Vec<super::ThumbEvent> {
-        Vec::new()
     }
 }
