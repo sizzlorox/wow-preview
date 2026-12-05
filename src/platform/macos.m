@@ -1,8 +1,11 @@
 #import <AppKit/AppKit.h>
 #import <ApplicationServices/ApplicationServices.h>
+#import <CoreMedia/CoreMedia.h>
+#import <CoreVideo/CoreVideo.h>
+#import <IOSurface/IOSurface.h>
+#import <QuartzCore/QuartzCore.h>
 #import <ScreenCaptureKit/ScreenCaptureKit.h>
 #include <stdbool.h>
-#include <stdatomic.h>
 
 typedef void (*WindowCallback)(void *, uint32_t, uint32_t, const char *, bool);
 
@@ -118,69 +121,543 @@ bool wp_capture_permission(bool request) {
     return request ? CGRequestScreenCaptureAccess() : CGPreflightScreenCaptureAccess();
 }
 
-bool wp_preview(uint32_t number, uint32_t pid, const char *title, uint8_t *rgba, size_t *width, size_t *height) {
-    if (@available(macOS 14.0, *)) {
-        @autoreleasepool {
-            static atomic_bool busy;
-            if (atomic_exchange(&busy, true)) return false;
-            NSString *expectedTitle = [NSString stringWithUTF8String:title];
-            dispatch_semaphore_t done = dispatch_semaphore_create(0);
-            __block NSData *pixels = nil;
-            __block size_t w = 0, h = 0;
-            void (^finish)(void) = ^{
-                atomic_store(&busy, false);
-                dispatch_semaphore_signal(done);
-            };
-            [SCShareableContent getShareableContentExcludingDesktopWindows:YES
-                onScreenWindowsOnly:YES completionHandler:^(SCShareableContent *content, NSError *error) {
-                SCWindow *match = nil;
-                for (SCWindow *window in content.windows) {
-                    if (window.windowID == number && (uint32_t)window.owningApplication.processID == pid &&
-                        [window.title isEqualToString:expectedTitle]) {
-                        match = window;
-                        break;
-                    }
-                }
-                if (error || !match || match.frame.size.width < 1 || match.frame.size.height < 1) {
-                    finish();
-                    return;
-                }
-                double scale = fmin(1.0, 512.0 / fmax(match.frame.size.width, match.frame.size.height));
-                SCStreamConfiguration *config = [SCStreamConfiguration new];
-                config.width = (size_t)fmax(1.0, floor(match.frame.size.width * scale));
-                config.height = (size_t)fmax(1.0, floor(match.frame.size.height * scale));
-                config.showsCursor = NO;
-                SCContentFilter *filter = [[SCContentFilter alloc] initWithDesktopIndependentWindow:match];
-                [SCScreenshotManager captureImageWithFilter:filter configuration:config
-                    completionHandler:^(CGImageRef image, NSError *captureError) {
-                    if (!image || captureError) { finish(); return; }
-                    size_t iw = CGImageGetWidth(image), ih = CGImageGetHeight(image);
-                    if (!iw || iw > 512 || !ih || ih > 512) { finish(); return; }
-                    NSMutableData *data = [NSMutableData dataWithLength:iw * ih * 4];
-                    CGColorSpaceRef rgb = CGColorSpaceCreateDeviceRGB();
-                    CGContextRef bitmap = CGBitmapContextCreate(data.mutableBytes, iw, ih, 8, iw * 4,
-                        rgb, kCGImageAlphaNoneSkipLast | kCGBitmapByteOrder32Big);
-                    CGColorSpaceRelease(rgb);
-                    if (bitmap) {
-                        CGContextDrawImage(bitmap, CGRectMake(0, 0, iw, ih), image);
-                        CGContextRelease(bitmap);
-                        uint8_t *bytes = data.mutableBytes;
-                        for (size_t i = 3; i < data.length; i += 4) bytes[i] = 255;
-                        pixels = data;
-                        w = iw;
-                        h = ih;
-                    }
-                    finish();
-                }];
-            }];
-            // After timeout, callbacks only touch their retained storage, never Rust's buffer.
-            if (dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC)) != 0 ||
-                !pixels) return false;
-            memcpy(rgba, pixels.bytes, pixels.length);
-            *width = w;
-            *height = h;
-            return true;
-        }
+// MARK: Live thumbnails
+//
+// Every function below runs AppKit work on the main thread. Rust coordinates are physical pixels
+// with a top-left origin on the primary display; they are scaled by the primary display's backing
+// scale factor and flipped into Cocoa's bottom-left point space.
+
+enum { ThumbActivate = 0, ThumbMinimize = 1, ThumbMoved = 2, ThumbResized = 3 };
+
+typedef void (*ThumbCallback)(void *, uint32_t, uint32_t, uint32_t, int32_t, int32_t);
+
+typedef struct {
+    uint32_t min_width, min_height, max_width, max_height;
+    uint8_t highlight_rgb[3];
+    uint32_t highlight_width;
+} ThumbConfig;
+
+typedef struct {
+    int32_t x, y;
+    uint32_t width, height;
+    const char *label;
+    bool active;
+    uint8_t opacity;
+    bool show_label;
+    bool highlight;
+    bool locked;
+    uint8_t max_fps;
+} ThumbState;
+
+static void *thumbContext;
+static ThumbCallback thumbCallback;
+static ThumbConfig thumbConfig = {96, 54, 960, 540, {173, 255, 47}, 3};
+
+static void onMain(dispatch_block_t block) {
+    if (NSThread.isMainThread) block();
+    else dispatch_sync(dispatch_get_main_queue(), block);
+}
+
+static void primaryScreen(CGFloat *scale, CGFloat *height) {
+    NSScreen *screen = NSScreen.screens.firstObject;
+    *scale = screen.backingScaleFactor > 0 ? screen.backingScaleFactor : 1;
+    *height = screen ? screen.frame.size.height : 0;
+}
+
+@interface WPThumbPanel : NSPanel
+@end
+
+@implementation WPThumbPanel
+- (BOOL)canBecomeKeyWindow { return NO; }
+- (BOOL)canBecomeMainWindow { return NO; }
+@end
+
+@class WPThumb;
+
+@interface WPThumbView : NSView
+@property (nonatomic, weak) WPThumb *owner;
+@end
+
+API_AVAILABLE(macos(14.0))
+@interface WPThumb : NSObject <SCStreamOutput, SCStreamDelegate>
+- (instancetype)initWithWindow:(uint32_t)number pid:(uint32_t)pid;
+- (void)apply:(const ThumbState *)state;
+- (void)close;
+- (void)leftDown:(NSEvent *)event;
+- (void)leftUp;
+- (void)rightDown;
+- (void)rightUp;
+- (void)dragged;
+@end
+
+@implementation WPThumbView
+- (BOOL)acceptsFirstMouse:(NSEvent *)event { return YES; }
+- (BOOL)mouseDownCanMoveWindow { return NO; }
+- (void)mouseDown:(NSEvent *)event {
+    if (@available(macOS 14.0, *)) [self.owner leftDown:event];
+}
+- (void)mouseUp:(NSEvent *)event {
+    if (@available(macOS 14.0, *)) [self.owner leftUp];
+}
+- (void)rightMouseDown:(NSEvent *)event {
+    if (@available(macOS 14.0, *)) [self.owner rightDown];
+}
+- (void)rightMouseUp:(NSEvent *)event {
+    if (@available(macOS 14.0, *)) [self.owner rightUp];
+}
+- (void)mouseDragged:(NSEvent *)event {
+    if (@available(macOS 14.0, *)) [self.owner dragged];
+}
+- (void)rightMouseDragged:(NSEvent *)event {
+    if (@available(macOS 14.0, *)) [self.owner dragged];
+}
+@end
+
+typedef enum { DragNone = 0, DragMove, DragResize } DragMode;
+
+@implementation WPThumb {
+    uint32_t _number, _pid;
+    WPThumbPanel *_panel;
+    WPThumbView *_view;
+    CALayer *_image;
+    CATextLayer *_label;
+    dispatch_queue_t _captureQueue;
+    // Capture state. `_generation` invalidates in-flight starts after a stop or close.
+    SCStream *_stream;
+    BOOL _starting;
+    NSUInteger _generation;
+    size_t _streamWidth, _streamHeight;
+    uint8_t _streamFps;
+    // Last applied state.
+    BOOL _shown, _closed, _active, _highlight, _showLabel, _locked;
+    uint8_t _fps;
+    // Mouse state.
+    BOOL _leftHeld, _rightHeld, _moved, _resized, _hasPending;
+    DragMode _mode;
+    NSPoint _dragMouse;
+    NSRect _dragFrame, _pending;
+}
+
+- (instancetype)initWithWindow:(uint32_t)number pid:(uint32_t)pid {
+    if (!(self = [super init])) return nil;
+    _number = number;
+    _pid = pid;
+    _fps = 1;
+    _captureQueue = dispatch_queue_create("wow-preview.thumbnail", DISPATCH_QUEUE_SERIAL);
+    _panel = [[WPThumbPanel alloc] initWithContentRect:NSMakeRect(0, 0, 160, 90)
+        styleMask:NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel
+        backing:NSBackingStoreBuffered defer:NO];
+    _panel.releasedWhenClosed = NO;
+    _panel.floatingPanel = YES;
+    _panel.level = NSStatusWindowLevel;
+    _panel.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces |
+        NSWindowCollectionBehaviorFullScreenAuxiliary | NSWindowCollectionBehaviorIgnoresCycle;
+    _panel.hidesOnDeactivate = NO;
+    _panel.becomesKeyOnlyIfNeeded = YES;
+    _panel.worksWhenModal = YES;
+    _panel.opaque = YES;
+    _panel.backgroundColor = NSColor.blackColor;
+    _panel.hasShadow = NO;
+    _panel.excludedFromWindowsMenu = YES;
+    _panel.movableByWindowBackground = NO;
+    _panel.animationBehavior = NSWindowAnimationBehaviorNone;
+
+    CALayer *root = [CALayer layer];
+    root.backgroundColor = NSColor.blackColor.CGColor;
+    root.borderColor = [NSColor colorWithSRGBRed:thumbConfig.highlight_rgb[0] / 255.0
+        green:thumbConfig.highlight_rgb[1] / 255.0 blue:thumbConfig.highlight_rgb[2] / 255.0
+        alpha:1].CGColor;
+    _image = [CALayer layer];
+    _image.contentsGravity = kCAGravityResizeAspect;
+    _image.backgroundColor = NSColor.blackColor.CGColor;
+    [root addSublayer:_image];
+    _label = [CATextLayer layer];
+    _label.font = (__bridge CFTypeRef)[NSFont boldSystemFontOfSize:12];
+    _label.fontSize = 12;
+    _label.foregroundColor = NSColor.whiteColor.CGColor;
+    _label.truncationMode = kCATruncationEnd;
+    _label.wrapped = NO;
+    _label.shadowColor = NSColor.blackColor.CGColor;
+    _label.shadowOpacity = 1;
+    _label.shadowRadius = 1.5;
+    _label.shadowOffset = CGSizeMake(1, -1);
+    _label.hidden = YES;
+    [root addSublayer:_label];
+
+    _view = [[WPThumbView alloc] initWithFrame:NSMakeRect(0, 0, 160, 90)];
+    _view.owner = self;
+    // Layer-hosting view: we own the layer tree.
+    _view.layer = root;
+    _view.wantsLayer = YES;
+    _panel.contentView = _view;
+    return self;
+}
+
+- (void)layoutLayers {
+    NSSize size = _view.bounds.size;
+    CGFloat border = _highlight && _active ? thumbConfig.highlight_width : 0;
+    CGFloat labelHeight = 16;
+    CALayer *root = _view.layer;
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    root.borderWidth = border;
+    _image.frame = CGRectInset(CGRectMake(0, 0, size.width, size.height), border, border);
+    _label.hidden = !_showLabel;
+    _label.contentsScale = _panel.backingScaleFactor > 0 ? _panel.backingScaleFactor : 1;
+    CGFloat top = root.geometryFlipped ? border + 2 : size.height - border - 2 - labelHeight;
+    _label.frame = CGRectMake(border + 4, top, fmax(0, size.width - 2 * border - 8), labelHeight);
+    [CATransaction commit];
+}
+
+- (void)apply:(const ThumbState *)state {
+    if (_closed) return;
+    _active = state->active;
+    _highlight = state->highlight;
+    _showLabel = state->show_label;
+    _locked = state->locked;
+    _fps = state->max_fps ? state->max_fps : 1;
+    NSString *label = state->label ? [NSString stringWithUTF8String:state->label] : nil;
+    if (![_label.string isEqual:label ?: @""]) _label.string = label ?: @"";
+    _panel.alphaValue = fmin(100, fmax(1, state->opacity)) / 100.0;
+
+    CGFloat scale, screenHeight;
+    primaryScreen(&scale, &screenHeight);
+    CGFloat width = fmax(1, state->width) / scale, height = fmax(1, state->height) / scale;
+    NSRect frame = NSMakeRect(state->x / scale, screenHeight - state->y / scale - height, width, height);
+    if (_mode != DragNone) {
+        _pending = frame;
+        _hasPending = YES;
+    } else if (!NSEqualRects(_panel.frame, frame)) {
+        [_panel setFrame:frame display:NO];
     }
-    return false;
+    [self layoutLayers];
+    if (!_shown) {
+        _shown = YES;
+        [_panel orderFrontRegardless];
+    }
+    [self syncStream];
+}
+
+// MARK: Capture
+
+- (SCStreamConfiguration *)configuration {
+    CGFloat scale = _panel.backingScaleFactor > 0 ? _panel.backingScaleFactor : 1;
+    NSSize size = _panel.frame.size;
+    _streamWidth = (size_t)fmax(2, round(size.width * scale));
+    _streamHeight = (size_t)fmax(2, round(size.height * scale));
+    _streamFps = _fps;
+    SCStreamConfiguration *config = [SCStreamConfiguration new];
+    config.width = _streamWidth;
+    config.height = _streamHeight;
+    config.minimumFrameInterval = CMTimeMake(1, _streamFps);
+    config.pixelFormat = kCVPixelFormatType_32BGRA;
+    config.showsCursor = NO;
+    config.queueDepth = 3;
+    config.scalesToFit = YES;
+    config.preservesAspectRatio = YES;
+    config.backgroundColor = CGColorGetConstantColor(kCGColorBlack);
+    return config;
+}
+
+- (void)syncStream {
+    if (_closed || _starting) return;
+    if (!_stream) {
+        [self startStream];
+        return;
+    }
+    CGFloat scale = _panel.backingScaleFactor > 0 ? _panel.backingScaleFactor : 1;
+    NSSize size = _panel.frame.size;
+    if ((size_t)fmax(2, round(size.width * scale)) != _streamWidth ||
+        (size_t)fmax(2, round(size.height * scale)) != _streamHeight || _fps != _streamFps) {
+        [_stream updateConfiguration:[self configuration] completionHandler:^(NSError *error) {}];
+    }
+}
+
+- (void)startStream {
+    _starting = YES;
+    NSUInteger generation = ++_generation;
+    uint32_t number = _number, pid = _pid;
+    __weak WPThumb *weakSelf = self;
+    [SCShareableContent getShareableContentExcludingDesktopWindows:YES onScreenWindowsOnly:NO
+        completionHandler:^(SCShareableContent *content, NSError *error) {
+        SCWindow *match = nil;
+        for (SCWindow *window in content.windows) {
+            if (window.windowID == number && (uint32_t)window.owningApplication.processID == pid) {
+                match = window;
+                break;
+            }
+        }
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [weakSelf beginCapture:match generation:generation];
+        });
+    }];
+}
+
+- (void)beginCapture:(SCWindow *)window generation:(NSUInteger)generation {
+    if (_closed || generation != _generation) return;
+    if (!window) {
+        // Unavailable window or no Screen Recording permission: stay black until the spec changes.
+        _starting = NO;
+        return;
+    }
+    SCContentFilter *filter = [[SCContentFilter alloc] initWithDesktopIndependentWindow:window];
+    SCStream *stream = [[SCStream alloc] initWithFilter:filter configuration:[self configuration]
+        delegate:self];
+    NSError *error = nil;
+    if (![stream addStreamOutput:self type:SCStreamOutputTypeScreen
+        sampleHandlerQueue:_captureQueue error:&error]) {
+        _starting = NO;
+        return;
+    }
+    _stream = stream;
+    __weak WPThumb *weakSelf = self;
+    [stream startCaptureWithCompletionHandler:^(NSError *startError) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            WPThumb *strongSelf = weakSelf;
+            if (strongSelf) {
+                [strongSelf captureStarted:stream error:startError];
+            } else if (!startError) {
+                [stream stopCaptureWithCompletionHandler:^(NSError *stopError) {}];
+            }
+        });
+    }];
+}
+
+- (void)captureStarted:(SCStream *)stream error:(NSError *)error {
+    if (stream != _stream) {
+        // Stopped or replaced while starting; make sure it does not keep running.
+        if (!error) [self retire:stream];
+        return;
+    }
+    _starting = NO;
+    if (error) {
+        [stream removeStreamOutput:self type:SCStreamOutputTypeScreen error:nil];
+        _stream = nil;
+        [self clearImage];
+        return;
+    }
+    [self syncStream];
+}
+
+- (void)retire:(SCStream *)stream {
+    [stream stopCaptureWithCompletionHandler:^(NSError *error) {
+        // Hop back so the last references to the stream and this object drop on the main thread.
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [stream removeStreamOutput:self type:SCStreamOutputTypeScreen error:nil];
+        });
+    }];
+}
+
+- (void)stopStream {
+    _generation++;
+    _starting = NO;
+    SCStream *stream = _stream;
+    _stream = nil;
+    if (stream) [self retire:stream];
+}
+
+- (void)clearImage {
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    _image.contents = nil;
+    [CATransaction commit];
+}
+
+- (void)stream:(SCStream *)stream didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
+        ofType:(SCStreamOutputType)type {
+    if (type != SCStreamOutputTypeScreen || !CMSampleBufferIsValid(sampleBuffer)) return;
+    CFArrayRef attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, false);
+    if (!attachments || CFArrayGetCount(attachments) < 1) return;
+    NSDictionary *info = (__bridge NSDictionary *)CFArrayGetValueAtIndex(attachments, 0);
+    NSNumber *status = info[SCStreamFrameInfoStatus];
+    if (!status || status.integerValue != SCFrameStatusComplete) return;
+    CVImageBufferRef buffer = CMSampleBufferGetImageBuffer(sampleBuffer);
+    if (!buffer) return;
+    IOSurfaceRef surface = CVPixelBufferGetIOSurface(buffer);
+    if (!surface) return;
+    // The strong reference keeps the IOSurface alive until the layer retains it on the main queue.
+    id contents = (__bridge id)surface;
+    __weak WPThumb *weakSelf = self;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [weakSelf showSurface:contents from:stream];
+    });
+}
+
+- (void)showSurface:(id)contents from:(SCStream *)stream {
+    if (_closed || stream != _stream) return;
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    _image.contents = contents;
+    [CATransaction commit];
+}
+
+- (void)stream:(SCStream *)stream didStopWithError:(NSError *)error {
+    __weak WPThumb *weakSelf = self;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [weakSelf streamStopped:stream];
+    });
+}
+
+- (void)streamStopped:(SCStream *)stream {
+    if (stream != _stream) return;
+    [stream removeStreamOutput:self type:SCStreamOutputTypeScreen error:nil];
+    _stream = nil;
+    _starting = NO;
+    [self clearImage];
+}
+
+// MARK: Mouse
+
+static void emitThumb(uint32_t kind, uint32_t number, uint32_t pid, int32_t a, int32_t b) {
+    if (thumbCallback) thumbCallback(thumbContext, kind, number, pid, a, b);
+}
+
+- (DragMode)wantedMode {
+    if (_locked || !_rightHeld) return DragNone;
+    return _leftHeld ? DragResize : DragMove;
+}
+
+- (void)updateMode {
+    DragMode mode = [self wantedMode];
+    if (mode != _mode) {
+        _mode = mode;
+        _dragMouse = NSEvent.mouseLocation;
+        _dragFrame = _panel.frame;
+    }
+    if (!_leftHeld && !_rightHeld) [self endDrag];
+}
+
+- (void)endDrag {
+    _mode = DragNone;
+    CGFloat scale, screenHeight;
+    primaryScreen(&scale, &screenHeight);
+    NSRect frame = _panel.frame;
+    if (_moved) {
+        emitThumb(ThumbMoved, _number, _pid, (int32_t)lround(frame.origin.x * scale),
+            (int32_t)lround((screenHeight - NSMaxY(frame)) * scale));
+    }
+    if (_resized) {
+        emitThumb(ThumbResized, _number, _pid, (int32_t)lround(frame.size.width * scale),
+            (int32_t)lround(frame.size.height * scale));
+    }
+    if (!_moved && !_resized && _hasPending && !NSEqualRects(_pending, frame)) {
+        [_panel setFrame:_pending display:NO];
+        [self layoutLayers];
+        [self syncStream];
+    }
+    _moved = _resized = _hasPending = NO;
+}
+
+- (void)leftDown:(NSEvent *)event {
+    _leftHeld = YES;
+    if (_rightHeld) {
+        [self updateMode];
+        return;
+    }
+    bool control = (event.modifierFlags & NSEventModifierFlagControl) != 0;
+    emitThumb(control ? ThumbMinimize : ThumbActivate, _number, _pid, 0, 0);
+}
+
+- (void)leftUp {
+    _leftHeld = NO;
+    [self updateMode];
+}
+
+- (void)rightDown {
+    _rightHeld = YES;
+    [self updateMode];
+}
+
+- (void)rightUp {
+    _rightHeld = NO;
+    // EVE-O leaves move/resize mode when the right button is released.
+    _leftHeld = _leftHeld && (NSEvent.pressedMouseButtons & 1) != 0;
+    [self updateMode];
+    if (_leftHeld) [self endDrag];
+}
+
+- (void)dragged {
+    if ([self wantedMode] != _mode) [self updateMode];
+    if (_mode == DragNone) return;
+    NSPoint mouse = NSEvent.mouseLocation;
+    CGFloat dx = mouse.x - _dragMouse.x, dy = mouse.y - _dragMouse.y;
+    if (_mode == DragMove) {
+        if (dx == 0 && dy == 0 && !_moved) return;
+        _moved = YES;
+        [_panel setFrameOrigin:NSMakePoint(_dragFrame.origin.x + dx, _dragFrame.origin.y + dy)];
+        return;
+    }
+    CGFloat scale, screenHeight;
+    primaryScreen(&scale, &screenHeight);
+    CGFloat width = fmin(fmax(_dragFrame.size.width + dx, thumbConfig.min_width / scale),
+        thumbConfig.max_width / scale);
+    CGFloat height = fmin(fmax(_dragFrame.size.height - dy, thumbConfig.min_height / scale),
+        thumbConfig.max_height / scale);
+    if (width == _panel.frame.size.width && height == _panel.frame.size.height) return;
+    _resized = YES;
+    // Keep the top-left corner fixed; Cocoa's origin is bottom-left.
+    [_panel setFrame:NSMakeRect(_dragFrame.origin.x, NSMaxY(_dragFrame) - height, width, height)
+        display:YES];
+    [self layoutLayers];
+}
+
+- (void)close {
+    if (_closed) return;
+    [self stopStream];
+    _closed = YES;
+    _view.owner = nil;
+    [self clearImage];
+    [_panel orderOut:nil];
+    [_panel close];
+}
+@end
+
+void wp_thumbs_set_callback(void *context, ThumbCallback callback, const ThumbConfig *config) {
+    ThumbConfig copy = config ? *config : thumbConfig;
+    onMain(^{
+        thumbContext = context;
+        thumbCallback = callback;
+        thumbConfig = copy;
+    });
+}
+
+void *wp_thumb_create(uint32_t number, uint32_t pid) {
+    __block void *handle = NULL;
+    if (@available(macOS 14.0, *)) {
+        onMain(^{
+            @autoreleasepool {
+                WPThumb *thumb = [[WPThumb alloc] initWithWindow:number pid:pid];
+                handle = (__bridge_retained void *)thumb;
+            }
+        });
+    }
+    return handle;
+}
+
+void wp_thumb_update(void *handle, const ThumbState *state) {
+    if (!handle || !state) return;
+    if (@available(macOS 14.0, *)) {
+        // Copy the label now: Rust frees it as soon as this call returns.
+        ThumbState copy = *state;
+        NSString *label = state->label ? [NSString stringWithUTF8String:state->label] : @"";
+        onMain(^{
+            @autoreleasepool {
+                ThumbState local = copy;
+                local.label = label.UTF8String;
+                [(__bridge WPThumb *)handle apply:&local];
+            }
+        });
+    }
+}
+
+void wp_thumb_destroy(void *handle) {
+    if (!handle) return;
+    if (@available(macOS 14.0, *)) {
+        onMain(^{
+            @autoreleasepool {
+                WPThumb *thumb = (__bridge_transfer WPThumb *)handle;
+                [thumb close];
+            }
+        });
+    }
 }

@@ -9,6 +9,10 @@ fn main() {
             "AppKit",
             "ApplicationServices",
             "CoreGraphics",
+            "CoreMedia",
+            "CoreVideo",
+            "IOSurface",
+            "QuartzCore",
             "ScreenCaptureKit",
         ] {
             println!("cargo:rustc-link-lib=framework={framework}");
