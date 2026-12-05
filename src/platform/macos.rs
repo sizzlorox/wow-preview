@@ -1,6 +1,6 @@
 use super::{
-    Action, Backend, HIGHLIGHT_RGB, HIGHLIGHT_WIDTH, MAX_THUMBNAIL, MIN_THUMBNAIL, ThumbEvent,
-    ThumbSpec, ThumbStyle, Thumbnails, Wake, Window, WindowId,
+    Action, Backend, MAX_THUMBNAIL, MIN_THUMBNAIL, ThumbEvent, ThumbSpec, ThumbStyle, Thumbnails,
+    Wake, Window, WindowId,
 };
 use std::{
     collections::{HashMap, hash_map::Entry},
@@ -86,8 +86,6 @@ struct ThumbConfig {
     min_height: u32,
     max_width: u32,
     max_height: u32,
-    highlight_rgb: [u8; 3],
-    highlight_width: u32,
 }
 
 /// Mirrors `ThumbState` in macos.m. `label` is only read during the call.
@@ -102,6 +100,8 @@ struct ThumbState {
     opacity: u8,
     show_label: bool,
     highlight: bool,
+    highlight_rgb: [u8; 3],
+    highlight_width: u8,
     locked: bool,
     max_fps: u8,
 }
@@ -186,8 +186,6 @@ impl Thumbnails for NativeThumbnails {
             min_height: MIN_THUMBNAIL[1],
             max_width: MAX_THUMBNAIL[0],
             max_height: MAX_THUMBNAIL[1],
-            highlight_rgb: HIGHLIGHT_RGB,
-            highlight_width: HIGHLIGHT_WIDTH,
         };
         let context = (&raw const *shared).cast_mut().cast();
         unsafe { wp_thumbs_set_callback(context, Some(thumb_event), &config) };
@@ -235,7 +233,9 @@ impl Thumbnails for NativeThumbnails {
                 active: spec.active,
                 opacity: style.opacity,
                 show_label: style.show_label,
-                highlight: style.highlight_active,
+                highlight: style.highlight_active && style.highlight_width > 0,
+                highlight_rgb: style.highlight_rgb,
+                highlight_width: style.highlight_width.min(10),
                 locked: style.locked,
                 max_fps: style.max_fps.max(1),
             };

@@ -133,8 +133,6 @@ typedef void (*ThumbCallback)(void *, uint32_t, uint32_t, uint32_t, int32_t, int
 
 typedef struct {
     uint32_t min_width, min_height, max_width, max_height;
-    uint8_t highlight_rgb[3];
-    uint32_t highlight_width;
 } ThumbConfig;
 
 typedef struct {
@@ -145,13 +143,15 @@ typedef struct {
     uint8_t opacity;
     bool show_label;
     bool highlight;
+    uint8_t highlight_rgb[3];
+    uint8_t highlight_width;
     bool locked;
     uint8_t max_fps;
 } ThumbState;
 
 static void *thumbContext;
 static ThumbCallback thumbCallback;
-static ThumbConfig thumbConfig = {96, 54, 960, 540, {173, 255, 47}, 3};
+static ThumbConfig thumbConfig = {96, 54, 960, 540};
 
 static void onMain(dispatch_block_t block) {
     if (NSThread.isMainThread) block();
@@ -230,7 +230,8 @@ typedef enum { DragNone = 0, DragMove, DragResize } DragMode;
     uint8_t _streamFps;
     // Last applied state.
     BOOL _shown, _closed, _active, _highlight, _showLabel, _locked;
-    uint8_t _fps;
+    uint8_t _fps, _highlightWidth, _highlightRgb[3];
+    CFTimeInterval _lastResizeCapture;
     // Mouse state.
     BOOL _leftHeld, _rightHeld, _moved, _resized, _hasPending;
     DragMode _mode;
@@ -264,9 +265,6 @@ typedef enum { DragNone = 0, DragMove, DragResize } DragMode;
 
     CALayer *root = [CALayer layer];
     root.backgroundColor = NSColor.blackColor.CGColor;
-    root.borderColor = [NSColor colorWithSRGBRed:thumbConfig.highlight_rgb[0] / 255.0
-        green:thumbConfig.highlight_rgb[1] / 255.0 blue:thumbConfig.highlight_rgb[2] / 255.0
-        alpha:1].CGColor;
     _image = [CALayer layer];
     _image.contentsGravity = kCAGravityResizeAspect;
     _image.backgroundColor = NSColor.blackColor.CGColor;
@@ -295,15 +293,19 @@ typedef enum { DragNone = 0, DragMove, DragResize } DragMode;
 
 - (void)layoutLayers {
     NSSize size = _view.bounds.size;
-    CGFloat border = _highlight && _active ? thumbConfig.highlight_width : 0;
+    CGFloat scale = _panel.backingScaleFactor > 0 ? _panel.backingScaleFactor : 1;
+    // Highlight width is in physical pixels like the rest of the interface.
+    CGFloat border = _highlight && _active && _highlightWidth ? _highlightWidth / scale : 0;
     CGFloat labelHeight = 16;
     CALayer *root = _view.layer;
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
     root.borderWidth = border;
+    root.borderColor = [NSColor colorWithSRGBRed:_highlightRgb[0] / 255.0
+        green:_highlightRgb[1] / 255.0 blue:_highlightRgb[2] / 255.0 alpha:1].CGColor;
     _image.frame = CGRectInset(CGRectMake(0, 0, size.width, size.height), border, border);
     _label.hidden = !_showLabel;
-    _label.contentsScale = _panel.backingScaleFactor > 0 ? _panel.backingScaleFactor : 1;
+    _label.contentsScale = scale;
     CGFloat top = root.geometryFlipped ? border + 2 : size.height - border - 2 - labelHeight;
     _label.frame = CGRectMake(border + 4, top, fmax(0, size.width - 2 * border - 8), labelHeight);
     [CATransaction commit];
@@ -313,12 +315,17 @@ typedef enum { DragNone = 0, DragMove, DragResize } DragMode;
     if (_closed) return;
     _active = state->active;
     _highlight = state->highlight;
+    _highlightWidth = state->highlight_width > 10 ? 10 : state->highlight_width;
+    memcpy(_highlightRgb, state->highlight_rgb, sizeof _highlightRgb);
     _showLabel = state->show_label;
     _locked = state->locked;
     _fps = state->max_fps ? state->max_fps : 1;
     NSString *label = state->label ? [NSString stringWithUTF8String:state->label] : nil;
     if (![_label.string isEqual:label ?: @""]) _label.string = label ?: @"";
-    _panel.alphaValue = fmin(100, fmax(1, state->opacity)) / 100.0;
+    CGFloat alpha = fmin(100, fmax(1, state->opacity)) / 100.0;
+    // A non-opaque window lets the window server blend it with what is behind it.
+    _panel.opaque = alpha >= 1;
+    _panel.alphaValue = alpha;
 
     CGFloat scale, screenHeight;
     primaryScreen(&scale, &screenHeight);
@@ -537,6 +544,7 @@ static void emitThumb(uint32_t kind, uint32_t number, uint32_t pid, int32_t a, i
             (int32_t)lround((screenHeight - NSMaxY(frame)) * scale));
     }
     if (_resized) {
+        [self syncStream];
         emitThumb(ThumbResized, _number, _pid, (int32_t)lround(frame.size.width * scale),
             (int32_t)lround(frame.size.height * scale));
     }
@@ -595,10 +603,19 @@ static void emitThumb(uint32_t kind, uint32_t number, uint32_t pid, int32_t a, i
         thumbConfig.max_height / scale);
     if (width == _panel.frame.size.width && height == _panel.frame.size.height) return;
     _resized = YES;
-    // Keep the top-left corner fixed; Cocoa's origin is bottom-left.
+    // Keep the top-left corner fixed; Cocoa's origin is bottom-left. The image layer scales the
+    // last frame immediately, and the stream is resized at most ten times a second.
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
     [_panel setFrame:NSMakeRect(_dragFrame.origin.x, NSMaxY(_dragFrame) - height, width, height)
         display:YES];
     [self layoutLayers];
+    [CATransaction commit];
+    CFTimeInterval now = CACurrentMediaTime();
+    if (now - _lastResizeCapture >= 0.1) {
+        _lastResizeCapture = now;
+        [self syncStream];
+    }
 }
 
 - (void)close {
