@@ -1,4 +1,4 @@
-//! System tray icon and menu, like EVE-O Preview's notification area icon.
+//! System tray icon and menu.
 
 use eframe::egui;
 use std::sync::{

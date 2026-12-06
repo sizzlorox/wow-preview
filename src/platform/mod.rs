@@ -101,7 +101,7 @@ pub struct ThumbStyle {
 pub const MIN_THUMBNAIL: [u32; 2] = [96, 54];
 pub const MAX_THUMBNAIL: [u32; 2] = [960, 540];
 
-/// User interaction with a thumbnail, following EVE-O Preview's mouse bindings.
+/// User interaction with a thumbnail through its mouse bindings.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ThumbEvent {
     /// Left click.

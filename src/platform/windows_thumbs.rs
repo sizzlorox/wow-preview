@@ -124,7 +124,7 @@ fn update_thumbnail(hwnd: HWND, shared: &Shared) {
         rect.right = (rect.right - inset).max(rect.left);
         rect.bottom = (rect.bottom - inset).max(rect.top);
     }
-    // Window opacity comes from the layered destination window, as in EVE-O Preview.
+    // Window opacity comes from the layered destination window.
     let properties = DWM_THUMBNAIL_PROPERTIES {
         dwFlags: DWM_TNP_RECTDESTINATION
             | DWM_TNP_VISIBLE
@@ -564,7 +564,7 @@ impl Thumb {
 
     fn set_opacity(&self, opacity: u8) {
         let alpha = (u32::from(opacity.min(100)) * 255 / 100) as u8;
-        // EVE-O keeps the label more legible than the image when translucent.
+        // Keep the label more legible than the image when translucent.
         let label_alpha = if opacity > 80 {
             255
         } else {
@@ -613,7 +613,7 @@ impl Drop for Thumb {
     }
 }
 
-/// One DWM-composited, topmost, non-activating popup per client, as in EVE-O Preview.
+/// One DWM-composited, topmost, non-activating popup per client.
 pub struct NativeThumbnails {
     instance: HINSTANCE,
     queue: Rc<RefCell<Vec<ThumbEvent>>>,

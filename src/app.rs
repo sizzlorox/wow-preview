@@ -202,13 +202,13 @@ pub fn layout_key(clients: &Clients, id: WindowId) -> Option<String> {
     }
 }
 
-/// Clients without a saved position are tiled edge to edge, four per row, like a fresh EVE-O layout.
+/// Clients without a saved position are tiled edge to edge, four per row.
 pub fn default_position(index: usize, size: [u32; 2]) -> [i32; 2] {
     let (column, row) = ((index % 4) as i32, (index / 4) as i32);
     [16 + column * size[0] as i32, 16 + row * size[1] as i32]
 }
 
-/// Snaps a dropped thumbnail's edges to nearby thumbnail edges, as EVE-O Preview does.
+/// Snaps a dropped thumbnail's edges to nearby thumbnail edges.
 pub fn snap(position: [i32; 2], size: [u32; 2], others: &[Rect]) -> [i32; 2] {
     let (w, h) = (size[0] as i32, size[1] as i32);
     let threshold = [(w / 10).max(20), (h / 10).max(20)];

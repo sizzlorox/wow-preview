@@ -14,6 +14,9 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
+use sync::SyncPanel;
+
+mod sync;
 
 pub struct Panel {
     store: Store,
@@ -36,6 +39,7 @@ pub struct Panel {
     settings_open: bool,
     diagnostics_open: bool,
     tab: Tab,
+    sync: SyncPanel,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -43,6 +47,7 @@ enum Tab {
     Thumbnails,
     Behavior,
     Hotkeys,
+    Sync,
 }
 
 /// The panel has a fixed size; its content scrolls vertically and wraps to this width.
@@ -87,6 +92,7 @@ impl Panel {
         } else {
             Err("Desktop window management is unavailable in this session.".into())
         };
+        let settings_folder = settings.wow_folder.clone();
         Self {
             store,
             start_in_tray: settings.start_in_tray,
@@ -107,6 +113,7 @@ impl Panel {
             settings_open: false,
             diagnostics_open: false,
             tab: Tab::Thumbnails,
+            sync: SyncPanel::new(&settings_folder),
         }
     }
 
@@ -181,6 +188,16 @@ impl Panel {
         if let Err(error) = self.store.save(&self.settings) {
             self.config_notice = Some(error);
         }
+    }
+
+    /// Remembers the Sync tab's game folder immediately, like thumbnail positions.
+    fn save_wow_folder(&mut self, folder: String) {
+        if folder == self.settings.wow_folder || folder.chars().count() > 1024 {
+            return;
+        }
+        self.settings.wow_folder = folder.clone();
+        self.draft.wow_folder = folder;
+        self.persist();
     }
 
     fn thumbnail_events(&mut self) {
@@ -631,12 +648,20 @@ impl Panel {
                 ] {
                     ui.selectable_value(&mut self.tab, tab, name);
                 }
+                ui.selectable_value(&mut self.tab, Tab::Sync, "Sync")
+                    .on_hover_text("Copy game and addon settings between accounts");
             });
             ui.separator();
             match self.tab {
                 Tab::Thumbnails => self.thumbnail_settings_ui(ui),
                 Tab::Behavior => self.behavior_settings_ui(ui),
                 Tab::Hotkeys => self.hotkey_settings_ui(ui),
+                Tab::Sync => {
+                    let running = self.clients.entries.len() + self.clients.suppressed;
+                    if let Some(folder) = self.sync.ui(ui, running) {
+                        self.save_wow_folder(folder);
+                    }
+                }
             }
         });
         if !dirty && self.settings_error.is_none() {

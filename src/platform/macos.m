@@ -588,7 +588,7 @@ static void emitThumb(uint32_t kind, uint32_t number, uint32_t pid, int32_t a, i
 
 - (void)rightUp {
     _rightHeld = NO;
-    // EVE-O leaves move/resize mode when the right button is released.
+    // Move/resize mode ends when the right button is released.
     _leftHeld = _leftHeld && (NSEvent.pressedMouseButtons & 1) != 0;
     [self updateMode];
     if (_leftHeld) [self endDrag];

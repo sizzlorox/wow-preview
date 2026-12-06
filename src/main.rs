@@ -8,6 +8,7 @@ mod platform;
 mod theme;
 mod tray;
 mod ui;
+mod wtf;
 
 use eframe::egui;
 

@@ -33,7 +33,7 @@ pub struct Settings {
     pub minimize_to_tray: bool,
     /// Start with the panel hidden in the system tray.
     pub start_in_tray: bool,
-    /// After switching to a client, minimize the other listed clients (EVE-O style).
+    /// After switching to a client, minimize the other listed clients.
     pub minimize_inactive: bool,
     /// Do not show a thumbnail for the client that currently has focus.
     pub hide_active: bool,
@@ -47,13 +47,15 @@ pub struct Settings {
     pub preview_fps: u8,
     pub show_labels: bool,
     pub highlight_active: bool,
-    /// Border colour of the active client's thumbnail (EVE-O default: GreenYellow).
+    /// Border colour of the active client's thumbnail (default: GreenYellow).
     pub highlight_color: [u8; 3],
     /// Border width in pixels; 0 disables the border.
     pub highlight_width: u8,
     pub lock_positions: bool,
     /// Screen positions of thumbnails, keyed by `app::layout_key`.
     pub layout: BTreeMap<String, [i32; 2]>,
+    /// World of Warcraft folder used by Settings → Sync; empty until the user chooses one.
+    pub wow_folder: String,
 }
 
 impl Default for Settings {
@@ -79,6 +81,7 @@ impl Default for Settings {
             highlight_width: 3,
             lock_positions: false,
             layout: BTreeMap::new(),
+            wow_folder: String::new(),
         }
     }
 }
@@ -170,6 +173,9 @@ impl Settings {
             })
         {
             return Err("Saved thumbnail layout is invalid.".into());
+        }
+        if self.wow_folder.chars().count() > 1024 || self.wow_folder.chars().any(char::is_control) {
+            return Err("World of Warcraft folder is invalid.".into());
         }
         let mut keys = std::collections::HashSet::new();
         for (i, binding) in self.hotkeys.iter().enumerate() {
